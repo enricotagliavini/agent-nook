@@ -108,6 +108,30 @@ mounts:
     target: ${HOME}/git
     type: bind
 
+  # === Common optional host mounts ===
+  # These are common across many setups and are commented out by default.
+  # Uncomment and adjust as needed.
+  #
+  # GitHub CLI config. ro-bind-try (like ro-bind, but skipped when the source
+  # is missing) is used so the sandbox does not fail if the source path is absent.
+  # - source: ${HOME}/.config/gh
+  #   target: ${HOME}/.config/gh
+  #   type: ro-bind-try
+  #
+  # Git config. Same reasoning: ro-bind-try skips the mount if the source is absent
+  # (this profile already mounts .gitconfig above as an active ro-bind).
+  # - source: ${HOME}/.gitconfig
+  #   target: ${HOME}/.gitconfig
+  #   type: ro-bind-try
+  #
+  # Custom bash history for the sandbox. create-source: true makes agent-nook
+  # create the file (as an empty file) if it does not exist yet.
+  # - source: ${HOME}/.bash_history_an
+  #   target: ${HOME}/.bash_history
+  #   type: bind
+  #   create-source: true
+  #   create-as: file
+
   # in case you have a custom .npmrc. You can also make this a RW bind and add create-as: file and create-source: true
   # the bind should be made RW if you wish to change the npm configuration file from inside the sandbox. In that case
   # it's recommended to bind it to a dedicated persistend file, different from the one on the host system, in case
