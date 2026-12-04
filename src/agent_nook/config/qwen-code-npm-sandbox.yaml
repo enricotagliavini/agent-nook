@@ -311,8 +311,8 @@ hostname: "qwen-code-nook"
 #                 (no shell is involved; tokenized into arguments with
 #                 shlex). Arguments with spaces or shell metacharacters are
 #                 wrapped in quotes, e.g.
-#                 "python3 /opt/stdio_bridge.py --listen ${STDIO_SOCKET_PATH} --
-#                  /opt/mcp-server/index.js"
+#                 "stdio-bridge --listen ${STDIO_SOCKET_PATH} --
+#                  node index.js"
 #   track-socket: optional. If true, agent-nook generates a unique socket
 #                 name at run time ({name}-{pid}-{counter}.sock) and wires
 #                 it into the command via the ${STDIO_SOCKET_PATH}
@@ -338,10 +338,27 @@ hostname: "qwen-code-nook"
 #
 # Example:
 # orchestration:
-#   - command: "python3 /opt/stdio_bridge.py --listen ${STDIO_SOCKET_PATH} -- node /opt/mcp-server/index.js"
+#   - command: stdio-bridge --listen ${STDIO_SOCKET_PATH} -- podman run -i --rm --init --pull=always --shm-size=1gb mcr.microsoft.com/playwright/mcp
 #     track-socket: true
-#     wait-timeout: 30
-#     keep: false
+#
+# To use the bridged MCP server from *inside* the sandbox, register the stdio
+# stub as an MCP server in your agent's settings.json. Qwen needs an allowlist
+# plus trust; other agents only need the mcpServers entry.
+#
+#   settings.json:
+#     {
+#       "mcpServers": {
+#         "playwrightstdio": {
+#           "command": "python3",
+#           "args": ["/run/stdio_stub.py"],
+#           "timeout": 30000,
+#           "trust": true
+#         }
+#       },
+#       "mcp": {
+#         "allowed": ["playwrightstdio"]
+#       }
+#     }
 #
 # === Secrets ===
 # secrets: secrets to make available inside the sandbox. Each secret is

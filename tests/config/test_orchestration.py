@@ -38,7 +38,7 @@ def _entry(**overrides) -> dict:
     they are normalized to the YAML hyphen keys the loader expects.
     """
     entry = {
-        "command": "python3 /opt/stdio_bridge.py --listen ${STDIO_SOCKET_PATH} -- node index.js",
+        "command": "stdio-bridge --listen ${STDIO_SOCKET_PATH} -- node index.js",
         "track-socket": True,
     }
     for key, value in overrides.items():
@@ -85,7 +85,7 @@ def test_load_valid_unix_entry():
     assert len(config.orchestration) == 1
     entry = config.orchestration[0]
     assert isinstance(entry, OrchestrationEntry)
-    assert entry.command == ["python3", "/opt/stdio_bridge.py", "--listen", "${STDIO_SOCKET_PATH}", "--", "node", "index.js"]
+    assert entry.command == ["stdio-bridge", "--listen", "${STDIO_SOCKET_PATH}", "--", "node", "index.js"]
     assert entry.track_socket is True
     assert entry.wait_timeout == 30
     assert entry.keep is False

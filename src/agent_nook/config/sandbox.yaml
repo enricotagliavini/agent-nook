@@ -248,8 +248,8 @@ hostname: "agent-sandbox"
 #                 (no shell is involved; tokenized into arguments with
 #                 shlex). Arguments with spaces or shell metacharacters are
 #                 wrapped in quotes, e.g.
-#                 "python3 /opt/stdio_bridge.py --listen ${STDIO_SOCKET_PATH} --
-#                  /opt/mcp-server/index.js"
+#                 "stdio-bridge --listen ${STDIO_SOCKET_PATH} --
+#                  node index.js"
 #   track-socket: optional. If true, agent-nook generates a unique socket
 #                 name at run time ({name}-{pid}-{counter}.sock) and wires
 #                 it into the command via the ${STDIO_SOCKET_PATH}
@@ -275,10 +275,8 @@ hostname: "agent-sandbox"
 #
 # Example:
 # orchestration:
-#   - command: "python3 /opt/stdio_bridge.py --listen ${STDIO_SOCKET_PATH} -- node /opt/mcp-server/index.js"
+#   - command: stdio-bridge --listen ${STDIO_SOCKET_PATH} -- podman run -i --rm --init --pull=always --shm-size=1gb mcr.microsoft.com/playwright/mcp
 #     track-socket: true
-#     wait-timeout: 30
-#     keep: false
 #
 # === Secrets ===
 # secrets: secrets to make available inside the sandbox. Each secret is
