@@ -327,17 +327,18 @@ class ConfigLoader:
                     f"{len(pending_srcs)} --overlay-src value(s) have no following --overlay/--ro-overlay/--tmp-overlay to attach to"
                 )
 
-        # OCI root mounts from --mount IMAGE (append). IMAGE is the OCI
-        # reference (docker://, oci:, or file:). Each entry is emitted as a raw
-        # dict so _parse_mounts validates it through the same pipeline as a
-        # config-file entry.
-        for image in getattr(args, "mount", []):
-            if not image:
-                raise ConfigValidationError("--mount expects an OCI reference (e.g. 'docker://alpine:3.19')")
-            result.setdefault("mounts", []).append({"type": "oci", "image": image})
+        # OCI root mount from --oci-image REF. REF is the OCI reference
+        # (docker://, oci:, or file:). Emitted as a raw dict so _parse_mounts
+        # validates it through the same pipeline as a config-file entry. An
+        # OCI image is the whole sandbox root, so this is a single value:
+        # there can be only one root. platform/persist are set in the config
+        # file; the pull policy is overridden per run with --pull.
+        oci_image = getattr(args, "oci_image", None)
+        if oci_image:
+            result.setdefault("mounts", []).append({"type": "oci", "image": oci_image})
 
         # --pull POLICY overrides the pull policy for every oci mount (config
-        # or --mount). never = use the cache only; newer = auto-pull when the
+        # or --oci-image). never = use the cache only; newer = auto-pull when the
         # image digest changed since the last materialization.
         pull_policy = getattr(args, "pull", None)
         if pull_policy is not None:

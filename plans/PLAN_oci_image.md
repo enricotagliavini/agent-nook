@@ -207,7 +207,7 @@ mounts:
   (materialization happens here, same as `create_source` in Layer 8).
 - `sandbox/bwrap_sandbox.py`: materialize OCI mounts (Layer 7/8) before `build()`;
   OCI staging cleanup in `finally` (like socket/orchestration cleanup).
-- `__main__.py`: `--mount oci:ref` (append) + `--pull never|newer` (override);
+- `__main__.py`: `--oci-image REF` + `--pull never|newer` (override);
   parsed in `_merge_cli_overrides`.
 - `config/sandbox.yaml` + `README.md`: docs / examples.
 
@@ -277,8 +277,8 @@ provisioned in the GitHub workflow, or the OCI tests fail on CI.
 - Tests: materialize called before build; cleanup in finally.
 
 ### Phase 5 — CLI [CHECKPOINT]
-- `__main__.py`: `--mount oci:ref` (append) + `--pull never|newer` (override) +
-  `_merge_cli_overrides` parses oci mounts (image, platform, pull, persist).
+- `__main__.py`: `--oci-image REF` (single value) + `--pull never|newer` (override);
+  `_merge_cli_overrides` parses the oci mount (image); platform/persist stay in the config file.
 - CLI tests: parsing + merge.
 
 ### Phase 6 — Docs + e2e + verify [FINAL]

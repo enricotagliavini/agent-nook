@@ -227,7 +227,7 @@ def _make_run_args(
     timeout: float | None = None,
     secrets: list[str] | None = None,
     secret_env: list[str] | None = None,
-    mount: list[str] | None = None,
+    oci_image: str | None = None,
     pull: str | None = None,
 ) -> argparse.Namespace:
     """Build a minimal argparse.Namespace mimicking `agent-nook run` flags."""
@@ -245,7 +245,7 @@ def _make_run_args(
         unshare=[],
         env=[],
         unset_env=[],
-        mount=mount or [],
+        oci_image=oci_image,
         pull=pull,
         secret=secrets if secrets is not None else [],
         secret_env=secret_env if secret_env is not None else [],
@@ -664,34 +664,35 @@ def test_load_with_overrides_malformed_tmp_overlay_value_errors(tmp_path):
         ConfigLoader().load_with_overrides(args, path=str(config_file))
 
 
-def test_load_with_overrides_mount_oci_appends_mount(tmp_path):
-    """A single --mount appends an oci mount carrying the OCI reference as image."""
+def test_load_with_overrides_oci_image_mount(tmp_path):
+    """A single --oci-image appends an oci mount carrying the reference as image."""
     config_file = tmp_path / "sandbox.yaml"
     config_file.write_text("name: test\n", encoding="utf-8")
 
-    config = ConfigLoader().load_with_overrides(_make_run_args(mount=["docker://alpine:3.19"]), path=str(config_file))
+    config = ConfigLoader().load_with_overrides(_make_run_args(oci_image="docker://alpine:3.19"), path=str(config_file))
 
     oci_mounts = [m for m in config.mounts if m.type == "oci"]
     assert len(oci_mounts) == 1
     assert oci_mounts[0].image == "docker://alpine:3.19"
 
 
-def test_load_with_overrides_multiple_mounts_append_in_order(tmp_path):
-    """Repeated --mount appends multiple oci mounts in command-line order."""
+def test_load_with_overrides_oci_image_coexists_with_config_mounts(tmp_path):
+    """--oci-image adds an oci mount alongside the config's own mounts."""
     config_file = tmp_path / "sandbox.yaml"
-    config_file.write_text("name: test\n", encoding="utf-8")
-
-    config = ConfigLoader().load_with_overrides(
-        _make_run_args(mount=["docker://alpine:3.19", "file:/tmp/rootfs.tar"]),
-        path=str(config_file),
+    config_file.write_text(
+        "name: test\nmounts:\n  - target: /tmp\n    type: tmpfs\n",
+        encoding="utf-8",
     )
 
-    oci_mounts = [m for m in config.mounts if m.type == "oci"]
-    assert [m.image for m in oci_mounts] == ["docker://alpine:3.19", "file:/tmp/rootfs.tar"]
+    config = ConfigLoader().load_with_overrides(_make_run_args(oci_image="docker://alpine:3.19"), path=str(config_file))
+
+    types = [m.type for m in config.mounts]
+    assert types.count("oci") == 1
+    assert "tmpfs" in types
 
 
 def test_load_with_overrides_pull_override_applies_to_oci_mounts(tmp_path):
-    """--pull overrides the pull policy on both config and --mount oci mounts."""
+    """--pull overrides the pull policy on both config and --oci-image oci mounts."""
     config_file = tmp_path / "sandbox.yaml"
     config_file.write_text(
         "name: test\nmounts:\n  - type: oci\n    image: docker://alpine:3.19\n    pull: never\n",
@@ -699,7 +700,7 @@ def test_load_with_overrides_pull_override_applies_to_oci_mounts(tmp_path):
     )
 
     config = ConfigLoader().load_with_overrides(
-        _make_run_args(mount=["docker://ubuntu:24.04"], pull="newer"),
+        _make_run_args(oci_image="docker://ubuntu:24.04", pull="newer"),
         path=str(config_file),
     )
 

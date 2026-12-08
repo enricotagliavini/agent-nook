@@ -293,6 +293,8 @@ agent-nook logs -F -n 100
 | `--ro-overlay DEST` | Read-only overlayfs mount from at least two preceding `--overlay-src` layers (repeat for multiple) |
 | `--tmp-overlay DEST` | Overlayfs mount from preceding `--overlay-src` layers with non-persistent writes (repeat for multiple) |
 | `--overlay-src SRC` | Lower layer for the next `--overlay`/`--ro-overlay`/`--tmp-overlay` (repeat for multiple) |
+| `--oci-image REF` | Run the sandbox with this OCI image as the root (`REF` is `docker://`, `oci:`, or `file:`); materialized as a read-only root with a writable overlay on top (set `platform`/`persist` in the config file) |
+| `--pull POLICY` | Pull policy for oci mounts: `never` (use cache only) or `newer` (auto-pull when the image digest changed; overrides config) |
 | `--env KEY=VALUE` | Set environment variable (repeat for multiple) |
 | `--unset-env KEY` | Unset environment variable (repeat for multiple) |
 | `--secret NAME=SOURCE` | Add a secret from a host file (`NAME=/path`) or a host command (`NAME=cmd:ARGS`); the command's stdout becomes the secret value (a single trailing newline is stripped). Read-only bind-mounted at `/run/secrets/<name>` (repeat for multiple) |
@@ -473,8 +475,7 @@ CLI equivalents:
 - `--ro-overlay DEST` → `type: ro-overlay`
 - `--tmp-overlay DEST` → `type: tmp-overlay`
 - `--overlay-src SRC` → an entry in `overlay-src` of the next overlay mount
-- `--mount oci:REF` → `type: oci` with `image: REF`; add `pull`, `persist`,
-  and `platform` as needed (see the `oci` example above)
+- `--oci-image REF` → `type: oci` with `image: REF` (the OCI reference: `docker://`, `oci:`, or `file:`). An OCI image becomes the sandbox root with a writable overlay on top; it is a single value (there is only one root). Set `platform`/`persist` in the config file; override the pull policy with `--pull`.
 
 Overlay mounts require a bubblewrap with overlay support (≥ 0.4.0) and, for
 multi-layer unions, a Linux kernel ≥ 4.0. Layer order: `overlay-src` entries
