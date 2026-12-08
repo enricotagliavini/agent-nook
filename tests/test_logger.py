@@ -100,6 +100,58 @@ def test_set_sandbox_name_tags_lines_and_keeps_log_file(isolated_agent_nook_logg
     assert any(re.search(rf"^{LINE_RE} - agent_nook\[mybox\] - INFO - after sandbox$", line) for line in lines)
 
 
+def test_default_level_records_debug_in_file_while_console_stays_info(
+    isolated_agent_nook_logger,
+    capsys,
+):
+    """By default the log file holds DEBUG detail even though the console only
+    shows INFO+. Also verifies -v/--verbose surfaces DEBUG on the console.
+
+    Guards against regressing the "agent_nook" logger's own effective level to
+    the requested verbosity. Python checks isEnabledFor against the logger's
+    level before dispatching to any handler, so if that level were set to INFO
+    DEBUG would be dropped everywhere (console AND file), defeating the intent
+    to capture everything on disk while keeping the screen clean. The logger
+    must stay at DEBUG with per-handler filtering instead.
+    """
+    logger = main_logger(level="INFO")
+
+    # The logger is a pass-through; verbosity lives on the handlers below it.
+    assert logging.getLevelName(logger.level) == "DEBUG"
+
+    # File handler records everything (DEBUG+); console stays at INFO.
+    levels = {type(h).__name__: getattr(h, "level", None) for h in logger.handlers}
+    file_levels = [v for k, v in levels.items() if k == "RotatingFileHandler"]
+    stream_levels = [v for k, v in levels.items() if k == "StreamHandler"]
+    assert file_levels and logging.getLevelName(file_levels[0]) == "DEBUG"
+    assert stream_levels and logging.getLevelName(stream_levels[0]) == "INFO"
+
+    logger.debug("debug-only-line")
+    logger.info("info-only-line")
+
+    lines = Path(get_log_file_path()).read_text(encoding="utf-8").splitlines()
+    assert any(re.search(rf"^{LINE_RE} - agent_nook - DEBUG - debug-only-line$", line) for line in lines)
+    assert any(re.search(rf"^{LINE_RE} - agent_nook - INFO - info-only-line$", line) for line in lines)
+
+    # Default verbosity keeps DEBUG off the console but not off the file.
+    captured = capsys.readouterr()
+    assert "debug-only-line" not in captured.out
+    assert "info-only-line" in captured.out
+
+    # Verbose (-v/--verbose) drops the stream handler to DEBUG too, so DEBUG
+    # now reaches the console as well as the file.
+    main_logger(level="DEBUG")
+    stream_handler = next(
+        h
+        for h in logger.handlers
+        if isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)
+    )
+    assert logging.getLevelName(getattr(stream_handler, "level", 0)) == "DEBUG"
+    logger.debug("debug-with-verbose")
+    captured = capsys.readouterr()
+    assert "debug-with-verbose" in captured.out
+
+
 def test_logger_falls_back_to_tmp_and_getters_agree(isolated_agent_nook_logger, tmp_path, monkeypatch):
     """When the XDG state dir is not writable, the logger falls back to /tmp,
     and get_log_file_path()/get_log_directory() report that /tmp path — the

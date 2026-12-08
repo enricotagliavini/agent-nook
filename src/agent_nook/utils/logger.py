@@ -176,7 +176,10 @@ def _setup_logger(
 
     Args:
         name: The logger name.
-        level: Log level as string (DEBUG, INFO, WARNING, ERROR, CRITICAL).
+        level: Console/stream verbosity (DEBUG, INFO, WARNING, ERROR, CRITICAL).
+            Controls only what reaches the console and other stream handlers;
+            the logger itself stays at DEBUG so the file handler always records
+            everything. Defaults to INFO.
         use_file: Whether to enable file logging (requires write permissions).
         use_console: Whether to enable console logging.
         log_file: Optional absolute path to the log file.
@@ -186,16 +189,25 @@ def _setup_logger(
 
     Log file location: ~/.local/state/agent-nook/agent-nook.log
 
-    The logger uses:
-    - RotatingFileHandler: writes to disk, rotates at 10MB, keeps 10 backups.
-    - StreamHandler: outputs INFO+ to stdout/stderr.
+    Verbosity model:
+    - The "agent_nook" logger sits at DEBUG and acts as a pass-through; records
+      are never dropped before a handler sees them.
+    - Handlers decide what actually goes out:
+        * StreamHandler (console): filters at ``level`` — the effective
+          verbosity (INFO+ on screen by default, WARNING+ with --quiet,
+          DEBUG+ with -v/--verbose).
+        * RotatingFileHandler: always at DEBUG — captures everything on disk
+          for later inspection regardless of the on-screen level.
     """
     global _log_file_path
 
+    # Console/stream verbosity: the requested level coerced to a logging value
+    # (falls back to INFO for anything unrecognised). The logger itself stays
+    # at DEBUG (pass-through); see the docstring.
     log_level = getattr(logging, level.upper(), logging.INFO)
 
     logger = logging.getLogger(name)
-    logger.setLevel(log_level)
+    logger.setLevel(logging.DEBUG)
 
     # Check if already configured (has handlers)
     if logger.handlers:
