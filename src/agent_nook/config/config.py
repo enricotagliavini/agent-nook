@@ -127,9 +127,10 @@ class Mount:
         `overlay_src` layers; `tmp-overlay` requires `target` and at least one
         `overlay_src` layer. `source`/`workdir` are forbidden for ro-overlay and
         tmp-overlay, and `overlay_src`/`workdir` for all non-overlay types.
-      - `oci` requires `image` (the OCI reference) and `target` == "/"; `pull`
-        (if set) must be "never" or "newer". `platform` (optional str) and
-        `persist` (bool) are accepted as-is.
+      - `oci` requires `image` (the OCI reference); `target` defaults to "/"
+        (a non-empty string is accepted as-is). `pull` (if set) must be
+        "never" or "newer". `platform` (optional str) and `persist` (bool)
+        are accepted as-is.
 
     build() is invoked by the builder (Layer 7, build_mounts_order()) when the
     bwrap command line is constructed. It is a defensive boundary that catches
@@ -144,6 +145,8 @@ class Mount:
     Args:
         source: The source path (required for bind, ro-bind, dev-bind types).
         target: The target path inside the sandbox (required for all types).
+              For `oci` mounts it defaults to "/" (the image is the whole
+              root) and is optional.
         type: The mount type. Must be one of: bind, ro-bind, dev-bind, bind-try,
               ro-bind-try, dev-bind-try, tmpfs,
               proc, dev, dir.
@@ -221,8 +224,9 @@ class Mount:
             one `overlay_src` layer. `source`/`workdir` are rejected for
             ro-overlay and tmp-overlay; `overlay_src`/`workdir` are rejected for
             non-overlay types.
-          - `oci` requires `image` and `target` == "/"; `pull` (if set) must be
-            "never" or "newer".
+          - `oci` requires `image`; `target` defaults to "/" (a non-empty
+            string is accepted as-is). `pull` (if set) must be "never" or
+            "newer".
 
         Without this check, a Mount created programmatically with invalid
         fields could slip through to the bwrap builder, causing cryptic
@@ -417,7 +421,8 @@ class Mount:
 
         Validation performed:
           - ``image`` is required (the OCI reference, e.g. ``"ubuntu:24.04"``).
-          - ``target`` must be ``/`` (an OCI image is the whole root).
+          - ``target`` defaults to ``/`` (an OCI image is the whole root); a
+            non-empty string is accepted as-is.
           - ``pull`` (optional) must be ``never`` or ``newer``.
           - ``platform`` (optional str) and ``persist`` (bool) are accepted as-is.
 
@@ -428,13 +433,16 @@ class Mount:
             A list of bwrap CLI arguments for this mount.
 
         Raises:
-            ValueError: If the mount is malformed (missing image, target other
-                than "/", or an invalid pull policy).
+            ValueError: If the mount is malformed (missing image, a non-string
+                target, or an invalid pull policy).
         """
         if self.image is None:
             raise ValueError("oci mount requires a non-empty 'image' (the OCI image reference, e.g. 'ubuntu:24.04')")
-        if self.target != "/":
-            raise ValueError(f"oci mount target must be '/', got {self.target!r}")
+        # An OCI image is the whole root, so the mount target defaults to "/".
+        # A different (non-empty) target is allowed rather than rejected.
+        if self.target is not None and (not isinstance(self.target, str) or not self.target):
+            raise ValueError("oci mount target must be a non-empty string")
+        target = self.target or "/"
         if self.pull is not None and self.pull not in ("never", "newer"):
             raise ValueError(f"oci mount 'pull' must be 'never' or 'newer', got {self.pull!r}")
         if self.overlay_src or self.workdir is not None:
@@ -451,9 +459,9 @@ class Mount:
         lower, upper, work = materialize(self)
         args: list[str] = ["--overlay-src", lower]
         if self.persist:
-            args.extend(["--overlay", upper, work, self.target])
+            args.extend(["--overlay", upper, work, target])
         else:
-            args.extend(["--tmp-overlay", self.target])
+            args.extend(["--tmp-overlay", target])
         return args
 
     @staticmethod

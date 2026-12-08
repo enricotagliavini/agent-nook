@@ -169,7 +169,7 @@ single merged rootfs:
 mounts:
   - type: oci                       # new mount type
     image: docker://alpine:3.19     # required; OCI reference (docker://, oci:, file:)
-    target: /                       # required; always "/" for an OCI root
+    target: /                       # optional; defaults to "/" for an OCI root
     platform: linux/amd64           # optional; multi-arch selection (default: host)
     pull: never                     # optional; never | newer (default: never)
     persist: true                   # optional; upper survives runs (default true)
@@ -178,7 +178,9 @@ mounts:
 - `type: oci` — new, added to `_VALID_MOUNT_TYPES`.
 - `image` — required; the OCI reference. `docker://` (pull from registry),
   `oci:/path/to/layout`, or `file:/path/to/archive`.
-- `target` — required; must be `/` (an OCI image *is* the root).
+- `target` — optional; defaults to `/` (an OCI image *is* the root). A
+  non-empty string is accepted as-is; a different value is allowed though
+  unusual.
 - `platform` — optional; multi-arch selection (matched against `index.json`
   manifests; defaults to host platform).
 - `pull` — optional; `never` (default) or `newer` — see "Pull policy".
@@ -190,8 +192,8 @@ mounts:
 - `config.py`: add `Mount` fields `image`, `platform`, `pull`, `persist`;
   `Mount.build()` dispatches to a new `_build_oci_args()` for type `oci`.
   `Mount.build()` for `oci`:
-  - validates `image` set, `target == "/"`, `pull` ∈ {never,newer},
-    `persist` is bool;
+  - validates `image` set, `target` defaults to "/" (non-empty string
+    accepted as-is), `pull` ∈ {never,newer}, `persist` is bool;
   - calls the OCI module to materialize → returns `(lower, upper, work)`;
   - emits `--overlay-src lower` then (persist) `--overlay upper work target`
     or (transient) `--tmp-overlay target`.

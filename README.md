@@ -451,9 +451,9 @@ mounts:
 
 # OCI image as the read-only root, with a writable overlay on top (the image
 # is materialized into the cache and never modified). `pull` defaults to
-# "never"; `persist` defaults to true (persistent overlay).
+# "never"; `persist` defaults to true (persistent overlay). `target` is
+# optional and defaults to "/" (the image is the whole root).
   - image: ubuntu:24.04
-    target: /
     type: oci
     pull: newer
     persist: true
@@ -474,7 +474,7 @@ CLI equivalents:
 - `--tmp-overlay DEST` → `type: tmp-overlay`
 - `--overlay-src SRC` → an entry in `overlay-src` of the next overlay mount
 - `--mount oci:REF` → `type: oci` with `image: REF`; add `pull`, `persist`,
-  `upper`, `workdir`, and `platform` as needed (see the `oci` example above)
+  and `platform` as needed (see the `oci` example above)
 
 Overlay mounts require a bubblewrap with overlay support (≥ 0.4.0) and, for
 multi-layer unions, a Linux kernel ≥ 4.0. Layer order: `overlay-src` entries

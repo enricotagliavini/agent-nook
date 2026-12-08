@@ -33,10 +33,10 @@ def test_mount_build_oci_requires_image():
         Mount(target="/", type="oci").build()
 
 
-def test_mount_build_oci_requires_root_target():
-    """An oci mount whose target is not / raises ValueError."""
+def test_mount_build_oci_invalid_target_type():
+    """An oci mount with a non-string target raises ValueError (before materialize)."""
     with pytest.raises(ValueError, match="target"):
-        Mount(image="ubuntu:24.04", target="/data", type="oci").build()
+        Mount(image="ubuntu:24.04", target=123, type="oci").build()
 
 
 def test_mount_build_oci_invalid_pull():

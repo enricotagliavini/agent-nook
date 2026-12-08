@@ -839,6 +839,16 @@ def test_load_from_dict_oci_mount_parses():
     assert mount.platform == "linux/amd64"
 
 
+def test_load_from_dict_oci_target_optional():
+    """An oci mount without target parses (target defaults to "/" at build time)."""
+    mount = ConfigLoader().load_from_dict(
+        {"name": "test", "mounts": [{"image": "ubuntu:24.04", "type": "oci"}]}
+    ).mounts[0]
+    assert mount.type == "oci"
+    assert mount.image == "ubuntu:24.04"
+    assert mount.target is None
+
+
 def test_load_from_dict_oci_image_required():
     """An oci mount without image is rejected."""
     with pytest.raises(ConfigValidationError, match="must be a non-empty string"):

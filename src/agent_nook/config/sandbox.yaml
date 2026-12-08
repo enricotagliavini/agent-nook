@@ -188,10 +188,11 @@ mounts:
   #   platform:   optional. OCI platform, e.g. "linux/amd64" (default: host).
   #
   # - image: ubuntu:24.04
-  #   target: /
   #   type: oci
   #   pull: newer
   #   persist: true
+  #
+  # `target` is optional and defaults to "/" (the image is the whole root).
   #
   # The persistent overlay upper/work dirs live under the cache (see below);
   # they are managed by agent-nook and are NOT set here.
