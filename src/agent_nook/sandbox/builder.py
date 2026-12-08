@@ -231,7 +231,13 @@ class BwrapBuilder:
         Returns:
             A list that can be passed directly to subprocess.run().
         """
-        args: list[str] = ["bwrap", "--die-with-parent", "--new-session"]
+        args: list[str] = ["bwrap", "--die-with-parent"]
+
+        # --new-session puts the sandbox in a fresh session (prevents TIOCSTI
+        # attacks). It is opt-out via SandboxConfig.new_session; the default
+        # config and CLI keep it on.
+        if self._config.new_session:
+            args.append("--new-session")
 
         # Custom uid / gid (bwrap's --uid / --gid). Requires --unshare-user,
         # which the default config enables. Emitted only when set so the

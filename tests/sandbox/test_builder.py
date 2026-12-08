@@ -40,6 +40,40 @@ def test_builder_basic():
     assert "/tmp" in cmd
 
 
+def test_builder_new_session_disabled():
+    """--new-session is omitted when new_session=False."""
+    config = SandboxConfig(
+        name="test",
+        chdir="/tmp",
+        mounts=[Mount(source="/host", target="/sandbox"), Mount(type="tmpfs", target="/tmp")],
+        capabilities=CapabilitySet(dropped=["ALL"]),
+        unshare=NamespaceSet(pid=True, uts=True),
+        die_with_parent=True,
+        new_session=False,
+    )
+    builder = BwrapBuilder(config)
+    cmd = builder.build(["echo", "hello"])
+
+    assert "--new-session" not in cmd
+
+
+def test_builder_new_session_enabled():
+    """--new-session is present when new_session=True (default)."""
+    config = SandboxConfig(
+        name="test",
+        chdir="/tmp",
+        mounts=[Mount(source="/host", target="/sandbox"), Mount(type="tmpfs", target="/tmp")],
+        capabilities=CapabilitySet(dropped=["ALL"]),
+        unshare=NamespaceSet(pid=True, uts=True),
+        die_with_parent=True,
+        new_session=True,
+    )
+    builder = BwrapBuilder(config)
+    cmd = builder.build(["echo", "hello"])
+
+    assert "--new-session" in cmd
+
+
 def test_builder_hostname():
     """Test builder with custom hostname."""
     config = SandboxConfig(
