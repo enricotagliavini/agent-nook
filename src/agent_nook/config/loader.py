@@ -159,6 +159,7 @@ class ConfigLoader:
             "overlay",
             "ro-overlay",
             "tmp-overlay",
+            "oci",
         }
     )
     # Types that carry a host source. Only these accept `create-source`/
@@ -638,6 +639,9 @@ class ConfigLoader:
               * 'workdir' must be a non-empty string and is only valid for
                 overlay/ro-overlay/tmp-overlay mounts.
               * 'source' is not valid for ro-overlay/tmp-overlay mounts.
+              * 'image' is required for oci mounts; 'platform'/'pull' are
+                optional ('pull' ∈ {never, newer}); 'persist' is a boolean.
+                These are rejected on all other mount types.
 
         Without this layer, a user could specify:
             mounts:
@@ -708,6 +712,37 @@ class ConfigLoader:
                     raise ConfigValidationError(f"mount[{i}]: 'workdir' must be a non-empty string")
             if mount_type in ("ro-overlay", "tmp-overlay") and "source" in mount:
                 raise ConfigValidationError(f"mount[{i}]: 'source' is not valid for '{mount_type}' mounts; use 'overlay-src' layers")
+
+            # OCI-specific fields (only valid for the oci type). `image` is the
+            # required OCI reference; `platform`/`pull` are optional; `persist`
+            # toggles a persistent overlay vs a transient tmpfs overlay. These
+            # keys are left in place (not popped) so they map onto the Mount
+            # dataclass fields below.
+            if mount_type == "oci":
+                image = mount.get("image")
+                if not isinstance(image, str) or not image:
+                    raise ConfigValidationError(f"mount[{i}]: 'image' must be a non-empty string")
+                if "platform" in mount:
+                    platform = mount["platform"]
+                    if not isinstance(platform, str) or not platform:
+                        raise ConfigValidationError(f"mount[{i}]: 'platform' must be a non-empty string")
+                if "pull" in mount:
+                    pull = mount["pull"]
+                    if not isinstance(pull, str) or pull not in ("never", "newer"):
+                        raise ConfigValidationError(f"mount[{i}]: 'pull' must be 'never' or 'newer', got {pull!r}")
+                if "persist" in mount:
+                    persist = mount["persist"]
+                    if not isinstance(persist, bool):
+                        raise ConfigValidationError(f"mount[{i}]: 'persist' must be a boolean")
+                if "upper" in mount:
+                    raise ConfigValidationError(
+                        f"mount[{i}]: 'upper' is not a valid 'oci' mount field; the overlay upper is managed in the cache"
+                    )
+            else:
+                # OCI fields are not valid for other mount types.
+                for key in ("image", "platform", "pull", "persist"):
+                    if key in mount:
+                        raise ConfigValidationError(f"mount[{i}]: '{key}' is only valid for 'oci' mounts, got type '{mount_type}'")
 
             validated_mounts.append(Mount(**mount))
         return validated_mounts

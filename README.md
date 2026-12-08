@@ -90,7 +90,7 @@ Bubblewrap creates a **userspace sandbox** by:
 
 ### Mount types
 
-Thirteen mount types are supported:
+Fourteen mount types are supported:
 
 | Type | Syntax | Description |
 |------|--------|-------------|
@@ -107,6 +107,7 @@ Thirteen mount types are supported:
 | `overlay` | `--overlay-src SRC… --overlay RWSRC WORKDIR DEST` | Writable overlayfs union; writes go to RWSRC |
 | `ro-overlay` | `--overlay-src SRC… --ro-overlay TARGET` | Read-only overlayfs union (≥2 layers) |
 | `tmp-overlay` | `--overlay-src SRC… --tmp-overlay TARGET` | Overlayfs union with non-persistent writes |
+| `oci` | `--overlay-src MERGED --overlay UPPER WORK /` | OCI image as read-only root with a writable overlay on top |
 
 ### Namespace isolation
 
@@ -371,7 +372,7 @@ Edit `~/.config/agent-nook/sandbox.yaml` to customize:
 
 ### Supported mount types
 
-Thirteen mount types are supported:
+Fourteen mount types are supported:
 
 ```yaml
 # Read-write bind mount
@@ -447,6 +448,15 @@ mounts:
     type: tmp-overlay
     overlay-src:
       - /host/lower1
+
+# OCI image as the read-only root, with a writable overlay on top (the image
+# is materialized into the cache and never modified). `pull` defaults to
+# "never"; `persist` defaults to true (persistent overlay).
+  - image: ubuntu:24.04
+    target: /
+    type: oci
+    pull: newer
+    persist: true
 ```
 
 CLI equivalents:
@@ -463,6 +473,8 @@ CLI equivalents:
 - `--ro-overlay DEST` → `type: ro-overlay`
 - `--tmp-overlay DEST` → `type: tmp-overlay`
 - `--overlay-src SRC` → an entry in `overlay-src` of the next overlay mount
+- `--mount oci:REF` → `type: oci` with `image: REF`; add `pull`, `persist`,
+  `upper`, `workdir`, and `platform` as needed (see the `oci` example above)
 
 Overlay mounts require a bubblewrap with overlay support (≥ 0.4.0) and, for
 multi-layer unions, a Linux kernel ≥ 4.0. Layer order: `overlay-src` entries

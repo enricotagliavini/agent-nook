@@ -106,6 +106,8 @@ class Mount:
                     "overlay-src": ["/host/lower1", "/host/lower2"]}
     - ro-overlay:  {"target": "/sandbox/path", "overlay-src": ["/host/lower1", "/host/lower2"]}
     - tmp-overlay: {"target": "/sandbox/path", "overlay-src": ["/host/lower1"]}
+    - oci:         {"image": "ubuntu:24.04", "target": "/", "pull": "never", "persist": false,
+                    "platform": "linux/amd64"}
 
     ## Validation
 
@@ -113,7 +115,7 @@ class Mount:
 
       - Mount type must be one of: bind, ro-bind, dev-bind, bind-try, ro-bind-try,
         dev-bind-try, tmpfs, proc, dev, dir,
-        overlay, ro-overlay, tmp-overlay.
+        overlay, ro-overlay, tmp-overlay, oci.
       - Bind/ro-bind/dev-bind and their *-try variants require both `source` and
         `target` to be non-None. `*-try` mounts (and `create-source`/`create-as`)
         are mutually exclusive: the try variants reject the source flags.
@@ -125,6 +127,9 @@ class Mount:
         `overlay_src` layers; `tmp-overlay` requires `target` and at least one
         `overlay_src` layer. `source`/`workdir` are forbidden for ro-overlay and
         tmp-overlay, and `overlay_src`/`workdir` for all non-overlay types.
+      - `oci` requires `image` (the OCI reference) and `target` == "/"; `pull`
+        (if set) must be "never" or "newer". `platform` (optional str) and
+        `persist` (bool) are accepted as-is.
 
     build() is invoked by the builder (Layer 7, build_mounts_order()) when the
     bwrap command line is constructed. It is a defensive boundary that catches
@@ -159,6 +164,23 @@ class Mount:
         workdir: Internal kernel workdir for `overlay` mounts: a directory on
               the same filesystem as `source`, created when missing. Only
               meaningful for `overlay` mounts. Default: None.
+        image: OCI image reference (e.g. `"ubuntu:24.04"`) for `oci` mounts.
+              Used as the read-only lower layer of an overlay, so the sandbox
+              root is a materialized image with a writable overlay on top.
+              Only meaningful for `oci` mounts. Default: None.
+        platform: OCI platform selector (e.g. `"linux/amd64"`) for `oci`
+              mounts. Optional; when unset, skopeo uses the host platform.
+              Only meaningful for `oci` mounts. Default: None.
+        pull: Pull policy for `oci` mounts: `"never"` (default, never contact
+              the registry — error if uncached) or `"newer"` (auto-pull when
+              the image digest has changed since the last materialization).
+              Only meaningful for `oci` mounts. Default: None (treated as
+              "never").
+        persist: Whether `oci` mounts keep their writable overlay between runs.
+              When True (default), a persistent overlay (`--overlay UPPER WORK
+              /`) is emitted; when False, a transient tmpfs overlay
+              (`--tmp-overlay /`) is used and writes are discarded on exit.
+              Only meaningful for `oci` mounts. Default: True.
     """
 
     source: str | None = field(default=None, repr=False)
@@ -170,6 +192,10 @@ class Mount:
     create_as: str = "dir"
     overlay_src: list[str] = field(default_factory=list)
     workdir: str | None = field(default=None, repr=False)
+    image: str | None = field(default=None, repr=False)
+    platform: str | None = field(default=None, repr=False)
+    pull: str | None = field(default=None, repr=False)
+    persist: bool = True
 
     def build(self) -> list[str]:
         """Build the bwrap arguments for this mount.
@@ -181,7 +207,7 @@ class Mount:
         Validation performed:
           - Mount type must be one of: bind, ro-bind, dev-bind, bind-try, ro-bind-try,
             dev-bind-try, tmpfs, proc, dev, dir,
-            overlay, ro-overlay, tmp-overlay.
+            overlay, ro-overlay, tmp-overlay, oci.
           - Bind/ro-bind/dev-bind and their *-try variants require both `source` and
             `target` to be non-None. `*-try` mounts (and `create-source`/`create-as`)
             are mutually exclusive: the try variants reject the source flags.
@@ -195,6 +221,8 @@ class Mount:
             one `overlay_src` layer. `source`/`workdir` are rejected for
             ro-overlay and tmp-overlay; `overlay_src`/`workdir` are rejected for
             non-overlay types.
+          - `oci` requires `image` and `target` == "/"; `pull` (if set) must be
+            "never" or "newer".
 
         Without this check, a Mount created programmatically with invalid
         fields could slip through to the bwrap builder, causing cryptic
@@ -225,10 +253,11 @@ class Mount:
             "overlay",
             "ro-overlay",
             "tmp-overlay",
+            "oci",
         ):
             raise ValueError(
                 f"Unknown mount type: {self.type}. "
-                "Valid types: bind, ro-bind, dev-bind, bind-try, ro-bind-try, dev-bind-try, tmpfs, proc, dev, dir, overlay, ro-overlay, tmp-overlay"
+                "Valid types: bind, ro-bind, dev-bind, bind-try, ro-bind-try, dev-bind-try, tmpfs, proc, dev, dir, overlay, ro-overlay, tmp-overlay, oci"
             )
 
         if self.create_as not in ("dir", "file"):
@@ -236,6 +265,9 @@ class Mount:
 
         if mount_type in ("overlay", "ro-overlay", "tmp-overlay"):
             return self._build_overlay_args(mount_type)
+
+        if mount_type == "oci":
+            return self._build_oci_args()
 
         if self.overlay_src or self.workdir is not None:
             raise ValueError(
@@ -372,6 +404,56 @@ class Mount:
                 raise ValueError("tmp-overlay mount requires at least one overlay-src layer")
             args.extend(["--tmp-overlay", self.target])
 
+        return args
+
+    def _build_oci_args(self) -> list[str]:
+        """Build the bwrap arguments for an OCI-image root mount.
+
+        Materializes the OCI image as a read-only lower layer and emits an
+        overlay mount on top, so the sandbox root is a materialized image with
+        a writable overlay — the original image is never modified. Writes are
+        either persistent (``persist: true`` -> ``--overlay UPPER WORK /``) or
+        transient (``persist: false`` -> ``--tmp-overlay /``).
+
+        Validation performed:
+          - ``image`` is required (the OCI reference, e.g. ``"ubuntu:24.04"``).
+          - ``target`` must be ``/`` (an OCI image is the whole root).
+          - ``pull`` (optional) must be ``never`` or ``newer``.
+          - ``platform`` (optional str) and ``persist`` (bool) are accepted as-is.
+
+        Args:
+            None.
+
+        Returns:
+            A list of bwrap CLI arguments for this mount.
+
+        Raises:
+            ValueError: If the mount is malformed (missing image, target other
+                than "/", or an invalid pull policy).
+        """
+        if self.image is None:
+            raise ValueError("oci mount requires a non-empty 'image' (the OCI image reference, e.g. 'ubuntu:24.04')")
+        if self.target != "/":
+            raise ValueError(f"oci mount target must be '/', got {self.target!r}")
+        if self.pull is not None and self.pull not in ("never", "newer"):
+            raise ValueError(f"oci mount 'pull' must be 'never' or 'newer', got {self.pull!r}")
+        if self.overlay_src or self.workdir is not None:
+            raise ValueError(
+                f"Mount type '{self.type}' does not support 'overlay-src'/'workdir' "
+                "(only overlay, ro-overlay and tmp-overlay mounts do)"
+            )
+
+        # Lazy import: sandbox/oci.py imports zstandard (native), which we do
+        # not want pulled in at config.py module load. Placed after validation
+        # so a malformed oci mount raises a clear ValueError before touching it.
+        from agent_nook.sandbox.oci import materialize
+
+        lower, upper, work = materialize(self)
+        args: list[str] = ["--overlay-src", lower]
+        if self.persist:
+            args.extend(["--overlay", upper, work, self.target])
+        else:
+            args.extend(["--tmp-overlay", self.target])
         return args
 
     @staticmethod

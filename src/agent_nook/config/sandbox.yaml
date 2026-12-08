@@ -170,6 +170,34 @@ mounts:
   #   overlay-src:
   #     - /data/lower1
 
+  # --- Mount type: oci → --overlay-src MERGED --overlay UPPER WORK / ---
+  # Use an OCI image as the read-only root, with a writable overlay on top.
+  # agent-nook materializes the image (skopeo → tarfile merge, with whiteout
+  # handling) into the cache, then emits an overlay mount so writes go to a
+  # writable layer and the original image is never touched. `workdir` must be
+  # on the same filesystem as `upper`.
+  #
+  #   image:      required. OCI reference, e.g. "docker://alpine:3.19",
+  #               "ubuntu:24.04" (docker:// implied) or "oci:/path/to/layout".
+  #   pull:       optional. "never" (default: never contact the registry,
+  #               error if uncached) or "newer" (auto-pull when the digest
+  #               changed since the last materialization).
+  #   persist:    optional. true (default) → persistent overlay (writes survive
+  #               across runs, discarded only when the image digest changes);
+  #               false → transient tmpfs overlay (writes discarded on exit).
+  #   platform:   optional. OCI platform, e.g. "linux/amd64" (default: host).
+  #
+  # - image: ubuntu:24.04
+  #   target: /
+  #   type: oci
+  #   pull: newer
+  #   persist: true
+  #
+  # The persistent overlay upper/work dirs live under the cache (see below);
+  # they are managed by agent-nook and are NOT set here.
+  #
+  # The cache lives under $XDG_CACHE_HOME/agent-nook (default ~/.cache/agent-nook).
+
 # Capabilities
 #
 # Default: drop ALL capabilities, keep none.

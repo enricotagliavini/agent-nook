@@ -811,3 +811,83 @@ def test_load_with_overrides_secret_without_separator_errors(tmp_path):
     args = _make_run_args(secrets=["no-separator"])
     with pytest.raises(ConfigValidationError, match="NAME=SOURCE"):
         ConfigLoader().load_with_overrides(args, path=str(config_file))
+
+
+def test_load_from_dict_oci_mount_parses():
+    """An oci mount parses its fields into the Mount dataclass as-is."""
+    config = ConfigLoader().load_from_dict(
+        {
+            "name": "test",
+            "mounts": [
+                {
+                    "image": "ubuntu:24.04",
+                    "target": "/",
+                    "type": "oci",
+                    "pull": "newer",
+                    "persist": True,
+                    "platform": "linux/amd64",
+                }
+            ],
+        }
+    )
+    mount = config.mounts[0]
+    assert mount.type == "oci"
+    assert mount.image == "ubuntu:24.04"
+    assert mount.target == "/"
+    assert mount.pull == "newer"
+    assert mount.persist is True
+    assert mount.platform == "linux/amd64"
+
+
+def test_load_from_dict_oci_image_required():
+    """An oci mount without image is rejected."""
+    with pytest.raises(ConfigValidationError, match="must be a non-empty string"):
+        ConfigLoader().load_from_dict({"name": "test", "mounts": [{"target": "/", "type": "oci"}]})
+
+
+def test_load_from_dict_oci_pull_restricted_values():
+    """oci pull must be 'never' or 'newer'."""
+    with pytest.raises(ConfigValidationError, match="'pull' must be"):
+        ConfigLoader().load_from_dict(
+            {"name": "test", "mounts": [{"image": "ubuntu", "target": "/", "type": "oci", "pull": "always"}]}
+        )
+
+
+def test_load_from_dict_oci_persist_must_be_boolean():
+    """oci persist must be a boolean."""
+    with pytest.raises(ConfigValidationError, match="'persist' must be a boolean"):
+        ConfigLoader().load_from_dict(
+            {"name": "test", "mounts": [{"image": "ubuntu", "target": "/", "type": "oci", "persist": "true"}]}
+        )
+
+
+def test_load_from_dict_oci_platform_must_be_string():
+    """oci platform must be a non-empty string."""
+    with pytest.raises(ConfigValidationError, match="'platform' must be"):
+        ConfigLoader().load_from_dict(
+            {"name": "test", "mounts": [{"image": "ubuntu", "target": "/", "type": "oci", "platform": 42}]}
+        )
+
+
+def test_load_from_dict_oci_fields_rejected_on_other_types():
+    """oci fields are rejected on non-oci mount types."""
+    with pytest.raises(ConfigValidationError, match="only valid for 'oci'"):
+        ConfigLoader().load_from_dict(
+            {"name": "test", "mounts": [{"target": "/data", "type": "bind", "image": "ubuntu"}]}
+        )
+    with pytest.raises(ConfigValidationError, match="only valid for 'oci'"):
+        ConfigLoader().load_from_dict(
+            {"name": "test", "mounts": [{"target": "/data", "type": "bind", "pull": "never"}]}
+        )
+    with pytest.raises(ConfigValidationError, match="only valid for 'oci'"):
+        ConfigLoader().load_from_dict(
+            {"name": "test", "mounts": [{"target": "/data", "type": "bind", "persist": True}]}
+        )
+
+
+def test_load_from_dict_oci_upper_rejected():
+    """'upper' is not a valid oci field (the overlay upper is managed in the cache)."""
+    with pytest.raises(ConfigValidationError, match="not a valid 'oci' mount field"):
+        ConfigLoader().load_from_dict(
+            {"name": "test", "mounts": [{"image": "ubuntu", "target": "/", "type": "oci", "upper": "/data/upper"}]}
+        )
