@@ -145,8 +145,8 @@ single merged rootfs:
 - **Resolve layers:** `index.json` → pick the manifest matching `platform`
   (multi-arch) → `layers` list (each has digest + mediaType).
 - **Per layer:** read the blob (`blobs/<digest-with-slash>`), decompress by
-  mediaType (gzip via stdlib `gzip`; zstd via optional `zstandard` — clear error
-  if missing) → `tarfile` → extract into the merged rootfs staging dir.
+  mediaType (gzip via stdlib `gzip`; zstd via the permanent `zstandard` dep) →
+  `tarfile` → extract into the merged rootfs staging dir.
 - **Whiteouts:** after applying each layer, process `.wh.*` entries as explicit
   deletes (`.wh.<name>` → delete `<name>`; `.wh..wh..opq` → opaque whiteout).
   This is what makes cross-layer deletions visible through the overlay (proven in
@@ -209,6 +209,29 @@ mounts:
   parsed in `_merge_cli_overrides`.
 - `config/sandbox.yaml` + `README.md`: docs / examples.
 
+## Dependencies & CI (locked)
+Runtime deps are a **system binary** (`skopeo`, like `bwrap`) and a **Python
+package** (`zstandard`); both must be declared in `pyproject.toml` *and*
+provisioned in the GitHub workflow, or the OCI tests fail on CI.
+
+- **skopeo — system binary, not a pip dependency.**
+  - **CI (`.github/workflows/tests.yml`):** `sudo apt-get install -y skopeo`
+    alongside bubblewrap, so the OCI e2e tests can run.
+  - **Tests:** guard every OCI e2e test with `shutil.which("skopeo")` (mirroring
+    the existing `bwrap` guard) — skip if skopeo is absent, so the suite still
+    passes on machines without it.
+  - **Docs:** document skopeo as a required runtime dependency in the README
+    (alongside bwrap).
+- **zstandard — permanent (required) Python dependency.** zstd is an OCI-standard
+  layer compression and is common on native `oci:`/`file:` images; gzip alone
+  cannot decode zstd layers, so the dep is required (not optional). (Docker
+  `docker://` layers are gzip by spec, so gzip suffices there — but the feature
+  supports native OCI images, which may be zstd.) gzip is stdlib.
+  - **pyproject.toml:** add to core `dependencies` alongside pyyaml
+    (`["pyyaml>=6.0", "zstandard>=0.19"]`). No separate extra.
+  - **CI:** `pip install -e ".[dev]"` already installs core deps → zstandard is
+    present, so the zstd-layer test runs unconditionally (no import guard/skip).
+
 ## Phases (checkpoint = `./run_tests.sh` + `ruff check src/ --fix` + `ruff format src/`)
 
 ### Phase 1 — Config schema: `Mount` oci fields + loader parsing [CHECKPOINT]
@@ -235,8 +258,9 @@ mounts:
   - Signal/atexit cleanup of the in-progress staging tree (Ctrl+C safety).
 - Tests: digest comparison (hit/miss), whiteout handling + merge order,
   publish swap + upper discard on update, cleanup/sweep, offline fallback,
-  gzip + (if `zstandard` installed) zstd layers, absolute-symlink extraction,
-  pull policy (`never` skips network / errors if uncached; `newer` auto-pulls).
+  gzip + zstd layers (zstandard is a permanent dep), absolute-symlink
+  extraction, pull policy (`never` skips network / errors if uncached;
+  `newer` auto-pulls).
 
 ### Phase 3 — Builder plumbing [CHECKPOINT]
 - `builder.py` `Mount.build("oci")`: materialize, emit overlay args
@@ -256,8 +280,11 @@ mounts:
 - CLI tests: parsing + merge.
 
 ### Phase 6 — Docs + e2e + verify [FINAL]
-- README OCI section + default `sandbox.yaml` example.
-- e2e (real bwrap, guarded by `shutil.which("bwrap")` + skopeo):
+- README OCI section (incl. skopeo as a required runtime dep) + default
+  `sandbox.yaml` example.
+- CI: `apt-get install -y skopeo` in `tests.yml` (zstandard ships with core
+  deps, so the zstd-layer test runs unconditionally).
+- e2e (real bwrap, guarded by `shutil.which("bwrap")` + `shutil.which("skopeo")`):
   - alpine image mounts as `/`; `cat /etc/os-release` shows alpine;
   - write a file under `/` appears (writable overlay);
   - `pull: newer` re-pulls on digest change, discards old `upper/`, new image
@@ -270,14 +297,22 @@ mounts:
 ## Files touched
 - New: `src/agent_nook/sandbox/oci.py`
 - Changed: `config/config.py`, `config/loader.py`, `config/sandbox.yaml`,
-  `sandbox/builder.py`, `sandbox/bwrap_sandbox.py`, `__main__.py`, `README.md`
+  `sandbox/builder.py`, `sandbox/bwrap_sandbox.py`, `__main__.py`, `README.md`,
+  `pyproject.toml` (add `zstandard` to core dependencies),
+  `.github/workflows/tests.yml` (install skopeo)
 - Tests: `tests/config/test_mount_oci.py`, `tests/sandbox/test_oci.py`,
   `tests/sandbox/test_builder_oci.py`, CLI tests, `tests/integration/test_oci_e2e.py`
 
 ## Notes / assumptions
-- **skopeo** is a required runtime dependency (checked at materialize time with a
-  clear error if absent). **zstandard** is an optional dep (zstd layers); gzip is
-  stdlib. Python 3.14 `tarfile` has no zstd support, hence the optional dep.
+- **Supported Python: 3.12+** (drop 3.10/3.11). 3.10 is EOL (Oct 2026) and
+  current `zstandard` requires `>=3.11`; 3.11 is EOL Oct 2027, so 3.12 is the
+  sensible floor. Implementation sets `requires-python = ">=3.12"`, CI matrix
+  `["3.12","3.13","3.14"]`, ruff `target-version = "py312"`.
+- **zstandard** is a permanent (required) Python dep — zstd is an OCI-standard
+  layer compression common on native OCI images, so gzip alone is insufficient.
+  Python 3.14 `tarfile` has native zstd support (PEP 774); 3.12/3.13 do **not**,
+  so the external dep is required across the supported range (kept on 3.14 too
+  for a single code path). gzip is stdlib.
 - **Digest = resolved manifest digest** (`skopeo inspect --format '{{.Digest}}'`),
   the value compared for "up to date" (podman's model; not mtime).
 - **No on-the-fly piping** with this skopeo (`docker-tar:` absent; `tarball:`
