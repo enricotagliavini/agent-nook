@@ -269,6 +269,82 @@ def test_load_with_overrides_no_timeout_flag_keeps_config(tmp_path):
     assert config.timeout == 60
 
 
+def test_load_from_dict_uid_gid():
+    """uid / gid are parsed from the config into the dataclass as-is."""
+    config = ConfigLoader().load_from_dict(
+        {
+            "name": "test",
+            "mounts": [{"target": "/run", "type": "tmpfs"}],
+            "uid": 1000,
+            "gid": 1001,
+        }
+    )
+    assert config.uid == 1000
+    assert config.gid == 1001
+
+
+def test_load_from_dict_uid_gid_default_none():
+    """uid / gid default to None when absent from the config."""
+    config = ConfigLoader().load_from_dict({"name": "test", "mounts": [{"target": "/run", "type": "tmpfs"}]})
+    assert config.uid is None
+    assert config.gid is None
+
+
+def test_load_from_dict_uid_wrong_type_errors():
+    """uid / gid must be integers; floats and bools are rejected."""
+    with pytest.raises(ConfigValidationError, match="must be an integer"):
+        ConfigLoader().load_from_dict({"name": "test", "mounts": [{"target": "/run", "type": "tmpfs"}], "uid": 1.5})
+    with pytest.raises(ConfigValidationError, match="must be an integer"):
+        ConfigLoader().load_from_dict({"name": "test", "mounts": [{"target": "/run", "type": "tmpfs"}], "gid": True})
+
+
+def test_load_with_overrides_uid_gid_cli(tmp_path):
+    """The --uid / --gid CLI flags override the config file values."""
+    config_file = tmp_path / "uid.yaml"
+    config_file.write_text(
+        "name: test\nmounts:\n  - target: /run\n    type: tmpfs\nuid: 500\ngid: 500\n",
+        encoding="utf-8",
+    )
+    args = argparse.Namespace(
+        config=None,
+        chdir=None,
+        die_with_parent=True,
+        new_session=True,
+        uid=2000,
+        gid=2001,
+        hostname=None,
+        timeout=None,
+        bind=[],
+        ro_bind=[],
+        cap_add=[],
+        cap_drop=[],
+        unshare=[],
+        env=[],
+        unset_env=[],
+        secret=[],
+        secret_env=[],
+    )
+
+    config = ConfigLoader().load_with_overrides(args, path=str(config_file))
+
+    assert config.uid == 2000
+    assert config.gid == 2001
+
+
+def test_load_with_overrides_no_uid_cli_keeps_config(tmp_path):
+    """Without --uid / --gid, the config file values are unchanged."""
+    config_file = tmp_path / "uid.yaml"
+    config_file.write_text(
+        "name: test\nmounts:\n  - target: /run\n    type: tmpfs\nuid: 700\ngid: 701\n",
+        encoding="utf-8",
+    )
+
+    config = ConfigLoader().load_with_overrides(_make_run_args(), path=str(config_file))
+
+    assert config.uid == 700
+    assert config.gid == 701
+
+
 def test_load_with_overrides_empty_mounts_with_cli_bind_succeeds(tmp_path):
     """A config file without mounts is rescued by a CLI --bind override."""
     config_file = tmp_path / "sandbox.yaml"

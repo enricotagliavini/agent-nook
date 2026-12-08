@@ -237,6 +237,14 @@ die_with_parent: true
 new_session: true
 hostname: "agent-sandbox"
 
+# === Identity ===
+# Optional uid/gid override for the sandbox process. Requires the user
+# namespace (--unshare-user, enabled by default above). When set, the
+# sandboxed process runs as this uid/gid instead of the host user.
+# Both are optional; omit them to run as the host user.
+#   uid: 1000
+#   gid: 1000
+
 # === Orchestration ===
 # Optional: commands started on the host (outside the sandbox) just before
 # the sandbox. agent-nook waits until each entry's socket is listening,

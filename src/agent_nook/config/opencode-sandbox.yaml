@@ -311,6 +311,14 @@ unshare:
 # === Session and hostname ===
 die_with_parent: true
 new_session: true
+
+# === Identity ===
+# Optional uid/gid override for the sandbox process. Requires the user
+# namespace (--unshare-user, enabled by default above). When set, the
+# sandboxed process runs as this uid/gid instead of the host user.
+# Both are optional; omit them to run as the host user.
+#   uid: 1000
+#   gid: 1000
 hostname: "agent-sandbox"
 
 # === Orchestration ===

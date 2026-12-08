@@ -57,6 +57,31 @@ def test_builder_hostname():
     assert "myhost" in cmd
 
 
+def test_builder_uid_gid():
+    """Test builder emits --uid / --gid when the config sets them."""
+    config = SandboxConfig(
+        name="test",
+        chdir="/tmp",
+        mounts=[Mount(target="/run", type="tmpfs")],
+        unshare=NamespaceSet(user=True),
+        uid=1000,
+        gid=1000,
+    )
+    builder = BwrapBuilder(config)
+    cmd = builder.build(["echo", "hello"])
+
+    assert ["--uid", "1000"] in [cmd[i : i + 2] for i in range(len(cmd) - 1)]
+    assert ["--gid", "1000"] in [cmd[i : i + 2] for i in range(len(cmd) - 1)]
+
+
+def test_builder_without_uid_gid():
+    """Without uid/gid set, the builder emits no --uid / --gid."""
+    config = SandboxConfig(name="test", mounts=[Mount(target="/run", type="tmpfs")])
+    cmd = BwrapBuilder(config).build(["echo", "hello"])
+    assert "--uid" not in cmd
+    assert "--gid" not in cmd
+
+
 def test_builder_with_proc_mount():
     """Test builder with proc mount."""
     config = SandboxConfig(

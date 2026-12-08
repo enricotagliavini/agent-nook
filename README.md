@@ -297,6 +297,8 @@ agent-nook logs -F -n 100
 | `--secret NAME=SOURCE` | Add a secret from a host file (`NAME=/path`) or a host command (`NAME=cmd:ARGS`); the command's stdout becomes the secret value (a single trailing newline is stripped). Read-only bind-mounted at `/run/secrets/<name>` (repeat for multiple) |
 | `--secret-env NAME=VAR` | Export a `--secret` inside the sandbox as the env var `VAR` (opt-in; without it the secret is file-only) (repeat for multiple) |
 | `--hostname HOSTNAME` | Set sandbox hostname |
+| `--uid UID` | Run the sandbox as this uid instead of the host user (requires `--unshare-user`) |
+| `--gid GID` | Run the sandbox as this gid instead of the host group (requires `--unshare-user`) |
 | `--timeout SECONDS` | Maximum execution time in seconds (overrides config) |
 | `--new-session` | Create new session (prevents TIOCSTI attacks, **default: on**) |
 | `--no-new-session` | Don't create new session (allows TIOCSTI) |
@@ -360,6 +362,8 @@ Edit `~/.config/agent-nook/sandbox.yaml` to customize:
 - **`hostname`**: Sandbox hostname (implies UTS namespace unshare)
 - **`die_with_parent`**: Kill sandbox children when parent exits (default: `true`). Relies on the kernel's `PDEATHSIG` (bwrap's `--die-with-parent`); on systems where that mechanism is restricted or ignored (some containerized/CI environments), sandboxed processes may outlive agent-nook.
 - **`new_session`**: Create a new session (prevents TIOCSTI attacks, default: `true`)
+- **`uid`**: Run the sandbox as this uid instead of the host user (default: unset = host user). Requires the `user` namespace in `unshare` (enabled by default). Can be overridden at runtime with `--uid UID`.
+- **`gid`**: Run the sandbox as this gid instead of the host group (default: unset = host group). Requires the `user` namespace in `unshare` (enabled by default). Can be overridden at runtime with `--gid GID`.
 - **`timeout`**: Maximum execution time in seconds (`null` = no timeout). Can be overridden at runtime with `--timeout SECONDS`. On timeout, agent-nook exits non-zero and kills the bwrap process; the sandboxed command itself is terminated via `die_with_parent`, so it carries the same platform caveat — on systems that ignore `PDEATHSIG`, the command may keep running until it finishes on its own.
 - **`env_vars`**: Environment variables to set (YAML map: `KEY: value`)
 - **`unset_vars`**: Environment variables to unset as a space-separated string, or `ALL` to clear all env vars (e.g. `unset_vars: "PATH HOME"` or `unset_vars: ALL`)

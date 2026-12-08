@@ -659,6 +659,12 @@ class SandboxConfig:
         - timeout: 60                    → Command fails after 60s
         - timeout: 0.5                   → Command fails after half a second
 
+    Identity:
+        - uid: int or None (default) → No override; the sandboxed process
+          runs as the host user. When set, bwrap's --uid runs it as this uid.
+          Requires --unshare-user (enabled by default in the config).
+        - gid: int or None (default) → Same, for the group (bwrap's --gid).
+
     Orchestration:
         - orchestration: list of OrchestrationEntry (default: empty)
         - Commands started on the host just before the sandbox; agent-nook
@@ -702,6 +708,8 @@ class SandboxConfig:
     secrets: list[Secret] = field(default_factory=list)
     die_with_parent: bool = True
     new_session: bool = True
+    uid: int | None = None
+    gid: int | None = None
     hostname: str | None = None
     timeout: int | float | None = None
     env_vars: dict[str, str] = field(default_factory=dict)

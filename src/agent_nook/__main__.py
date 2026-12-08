@@ -223,6 +223,12 @@ def main() -> int:
     )
     run_parser.add_argument("--hostname", metavar="HOSTNAME", help="Set sandbox hostname")
     run_parser.add_argument(
+        "--uid", type=int, metavar="UID", help="Run the sandbox as this uid instead of the host user (requires --unshare-user)"
+    )
+    run_parser.add_argument(
+        "--gid", type=int, metavar="GID", help="Run the sandbox as this gid instead of the host group (requires --unshare-user)"
+    )
+    run_parser.add_argument(
         "--new-session", action="store_true", default=True, help="Create new session (prevents TIOCSTI attacks, default: on)"
     )
     run_parser.add_argument(

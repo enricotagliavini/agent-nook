@@ -135,6 +135,8 @@ class ConfigLoader:
         "secrets": "list[dict]",
         "die_with_parent": "bool",
         "new_session": "bool",
+        "uid": "int | None",
+        "gid": "int | None",
         "hostname": "str | None",
         "timeout": "int | float | None",
         "env_vars": "dict[str, str]",
@@ -216,6 +218,12 @@ class ConfigLoader:
         # Override die_with_parent
         if hasattr(args, "die_with_parent") and args.die_with_parent is not True:
             result["die_with_parent"] = args.die_with_parent
+
+        # Override uid / gid (only when explicitly provided on the CLI)
+        if getattr(args, "uid", None) is not None:
+            result["uid"] = args.uid
+        if getattr(args, "gid", None) is not None:
+            result["gid"] = args.gid
 
         # Override new_session
         if hasattr(args, "new_session") and args.new_session is not True:
@@ -485,6 +493,8 @@ class ConfigLoader:
             secrets=secrets,
             die_with_parent=data.get("die_with_parent", True),
             new_session=data.get("new_session", True),
+            uid=data.get("uid"),
+            gid=data.get("gid"),
             hostname=hostname,
             timeout=timeout,
             env_vars=env_vars,
@@ -576,6 +586,13 @@ class ConfigLoader:
             elif expected_type == "int":
                 if not isinstance(value, int):
                     raise ConfigValidationError(f"Field '{field_name}' must be an integer, got {type(value).__name__}")
+            elif field_name in ("uid", "gid"):
+                # Optional integers; None is allowed (unset). bool is a
+                # subclass of int, so reject it explicitly.
+                if value is not None and (not isinstance(value, int) or isinstance(value, bool)):
+                    raise ConfigValidationError(
+                        f"Field '{field_name}' must be an integer, got {type(value).__name__}. Value: {value!r}"
+                    )
             elif expected_type in self._OPTIONAL_TYPES:
                 # Optional fields - already handled above with continue
                 pass

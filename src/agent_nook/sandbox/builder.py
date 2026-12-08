@@ -233,6 +233,14 @@ class BwrapBuilder:
         """
         args: list[str] = ["bwrap", "--die-with-parent", "--new-session"]
 
+        # Custom uid / gid (bwrap's --uid / --gid). Requires --unshare-user,
+        # which the default config enables. Emitted only when set so the
+        # common case (run as the host user) is unaffected.
+        if self._config.uid is not None:
+            args.extend(["--uid", str(self._config.uid)])
+        if self._config.gid is not None:
+            args.extend(["--gid", str(self._config.gid)])
+
         # Get mounts in topologically sorted order (parents before children)
         mount_args_list = build_mounts_order(self._config)
 
