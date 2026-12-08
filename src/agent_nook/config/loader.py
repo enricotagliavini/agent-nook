@@ -331,8 +331,8 @@ class ConfigLoader:
         # (docker://, oci:, or file:). Emitted as a raw dict so _parse_mounts
         # validates it through the same pipeline as a config-file entry. An
         # OCI image is the whole sandbox root, so this is a single value:
-        # there can be only one root. platform/persist are set in the config
-        # file; the pull policy is overridden per run with --pull.
+        # there can be only one root. platform/persist/reset are set in the
+        # config file; the pull policy is overridden per run with --pull.
         oci_image = getattr(args, "oci_image", None)
         if oci_image:
             result.setdefault("mounts", []).append({"type": "oci", "image": oci_image})
@@ -659,8 +659,8 @@ class ConfigLoader:
                 overlay/ro-overlay/tmp-overlay mounts.
               * 'source' is not valid for ro-overlay/tmp-overlay mounts.
               * 'image' is required for oci mounts; 'platform'/'pull' are
-                optional ('pull' ∈ {never, newer}); 'persist' is a boolean.
-                These are rejected on all other mount types.
+                optional ('pull' ∈ {never, newer}); 'persist'/'reset' are
+                booleans. These are rejected on all other mount types.
 
         Without this layer, a user could specify:
             mounts:
@@ -734,9 +734,10 @@ class ConfigLoader:
 
             # OCI-specific fields (only valid for the oci type). `image` is the
             # required OCI reference; `platform`/`pull` are optional; `persist`
-            # toggles a persistent overlay vs a transient tmpfs overlay. These
-            # keys are left in place (not popped) so they map onto the Mount
-            # dataclass fields below.
+            # toggles a persistent overlay vs a transient tmpfs overlay; `reset`
+            # discards the persistent overlay before the next run while keeping
+            # the cached image. These keys are left in place (not popped) so they
+            # map onto the Mount dataclass fields below.
             if mount_type == "oci":
                 image = mount.get("image")
                 if not isinstance(image, str) or not image:
@@ -753,13 +754,17 @@ class ConfigLoader:
                     persist = mount["persist"]
                     if not isinstance(persist, bool):
                         raise ConfigValidationError(f"mount[{i}]: 'persist' must be a boolean")
+                if "reset" in mount:
+                    reset = mount["reset"]
+                    if not isinstance(reset, bool):
+                        raise ConfigValidationError(f"mount[{i}]: 'reset' must be a boolean")
                 if "upper" in mount:
                     raise ConfigValidationError(
                         f"mount[{i}]: 'upper' is not a valid 'oci' mount field; the overlay upper is managed in the cache"
                     )
             else:
                 # OCI fields are not valid for other mount types.
-                for key in ("image", "platform", "pull", "persist"):
+                for key in ("image", "platform", "pull", "persist", "reset"):
                     if key in mount:
                         raise ConfigValidationError(f"mount[{i}]: '{key}' is only valid for 'oci' mounts, got type '{mount_type}'")
 

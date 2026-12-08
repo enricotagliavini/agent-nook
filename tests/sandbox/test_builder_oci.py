@@ -66,8 +66,9 @@ def test_builder_oci_materialize_called_with_mount_and_paths(monkeypatch):
     mount = Mount(image="ubuntu:24.04", type="oci", persist=True)
     seen = {}
 
-    def _materialize(m, cache_dir=None, pull=None):
+    def _materialize(m, cache_dir=None, pull=None, reset=None):
         seen["mount"] = m
+        seen["reset"] = reset
         return ("/img-lower", "/img-upper", "/img-work")
 
     monkeypatch.setattr(oci, "materialize", _materialize)
@@ -77,6 +78,24 @@ def test_builder_oci_materialize_called_with_mount_and_paths(monkeypatch):
     # materialize was invoked with the exact mount object (policy + fields).
     assert seen["mount"] is mount
     assert seen["mount"].image == "ubuntu:24.04"
+    # reset defaults to the mount's own value (False here).
+    assert seen["reset"] is False
     # The materialized lower/upper/work flow into the bwrap command.
     assert _contains(cmd, ["--overlay-src", "/img-lower", "--overlay", "/img-upper", "/img-work", "/"])
     assert "/init" in cmd
+
+
+def test_builder_oci_materialize_forwards_reset(monkeypatch):
+    """Mount.build() forwards the mount's reset value to materialize()."""
+    mount = Mount(image="ubuntu:24.04", type="oci", persist=True, reset=True)
+    seen = {}
+
+    def _materialize(m, cache_dir=None, pull=None, reset=None):
+        seen["reset"] = reset
+        return ("/img-lower", "/img-upper", "/img-work")
+
+    monkeypatch.setattr(oci, "materialize", _materialize)
+
+    builder.BwrapBuilder(_config(mount)).build(["/init"])
+
+    assert seen["reset"] is True

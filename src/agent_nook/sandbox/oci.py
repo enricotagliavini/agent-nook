@@ -570,7 +570,27 @@ def _cleanup_staging() -> None:
 # ───────────────────────────────────────────────────────────────────────────────
 # Public API
 # ───────────────────────────────────────────────────────────────────────────────
-def materialize(mount: Mount, cache_dir: str | None = None, pull: str | None = None) -> tuple[str, str, str]:
+def _reset_oci_state(image_dir: Path) -> None:
+    """Discard an image's persistent overlay, keeping the cached image.
+
+    Removes ``upper/`` and ``work/`` (the accumulated writable overlay) while
+    leaving ``lower/`` (the cached image) intact, so the next run starts clean
+    from the already-cached image without re-pulling or re-extracting. A no-op
+    when neither path exists.
+    """
+    removed = False
+    for name in ("upper", "work"):
+        target = image_dir / name
+        if target.exists():
+            _chmod_remove(target)
+            removed = True
+    if removed:
+        _log().debug("reset oci overlay for %s (kept cached image)", image_dir)
+
+
+def materialize(
+    mount: Mount, cache_dir: str | None = None, pull: str | None = None, reset: bool | None = None
+) -> tuple[str, str, str]:
     """Materialize an OCI mount's image and return ``(lower, upper, work)`` paths.
 
     Policy-aware (podman ``--pull`` style):
@@ -585,6 +605,13 @@ def materialize(mount: Mount, cache_dir: str | None = None, pull: str | None = N
         mount: The validated ``oci`` :class:`~agent_nook.config.config.Mount`.
         cache_dir: Optional cache root (defaults to ``$XDG_CACHE_HOME/agent-nook``).
         pull: Optional override for ``mount.pull``.
+        reset: Optional override for ``mount.reset``. When None, the mount's
+            ``reset`` value is used. When True, discard the image's persistent
+            overlay (``upper/`` and ``work/``) before applying the pull policy,
+            keeping the cached image (``lower/``); the next run then starts
+            clean from the already-cached image without re-pulling or
+            re-extracting. A no-op when the image is not cached (``lower/``
+            absent).
 
     Returns:
         A ``(lower, upper, work)`` tuple of absolute host paths for the bwrap
@@ -601,6 +628,18 @@ def materialize(mount: Mount, cache_dir: str | None = None, pull: str | None = N
     lower = image_dir / "lower"
     upper = image_dir / "upper"
     work = image_dir / "work"
+
+    # ``reset`` defaults to the mount's own value (like ``pull``), resolved
+    # here so callers may override it explicitly.
+    if reset is None:
+        reset = mount.reset
+
+    # Discard the persistent overlay (accumulated writes) before the policy
+    # runs, starting the next run clean from the cached image. The cached
+    # image (lower/) is kept; a re-pull below would discard upper/ anyway, so
+    # this only matters for the up-to-date path. A no-op when lower/ is absent.
+    if reset and lower.exists():
+        _reset_oci_state(image_dir)
 
     policy = mount.pull if pull is None else pull
     if policy is None:

@@ -107,7 +107,7 @@ class Mount:
     - ro-overlay:  {"target": "/sandbox/path", "overlay-src": ["/host/lower1", "/host/lower2"]}
     - tmp-overlay: {"target": "/sandbox/path", "overlay-src": ["/host/lower1"]}
     - oci:         {"image": "ubuntu:24.04", "target": "/", "pull": "never", "persist": false,
-                    "platform": "linux/amd64"}
+                    "platform": "linux/amd64", "reset": true}
 
     ## Validation
 
@@ -184,6 +184,11 @@ class Mount:
               /`) is emitted; when False, a transient tmpfs overlay
               (`--tmp-overlay /`) is used and writes are discarded on exit.
               Only meaningful for `oci` mounts. Default: True.
+        reset: Whether the `oci` mount discards its persistent overlay
+              (``upper/`` and ``work/`` under the cache) before the next run
+              while keeping the cached image (``lower/``). When True, the next
+              run starts clean from the already-cached image without re-pulling
+              or re-extracting. Only meaningful for `oci` mounts. Default: False.
     """
 
     source: str | None = field(default=None, repr=False)
@@ -199,6 +204,7 @@ class Mount:
     platform: str | None = field(default=None, repr=False)
     pull: str | None = field(default=None, repr=False)
     persist: bool = True
+    reset: bool = False
 
     def build(self) -> list[str]:
         """Build the bwrap arguments for this mount.
@@ -456,7 +462,7 @@ class Mount:
         # so a malformed oci mount raises a clear ValueError before touching it.
         from agent_nook.sandbox.oci import materialize
 
-        lower, upper, work = materialize(self)
+        lower, upper, work = materialize(self, reset=self.reset)
         args: list[str] = ["--overlay-src", lower]
         if self.persist:
             args.extend(["--overlay", upper, work, target])

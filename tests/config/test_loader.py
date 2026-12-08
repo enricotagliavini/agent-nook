@@ -909,6 +909,7 @@ def test_load_from_dict_oci_mount_parses():
                     "type": "oci",
                     "pull": "newer",
                     "persist": True,
+                    "reset": True,
                     "platform": "linux/amd64",
                 }
             ],
@@ -920,6 +921,7 @@ def test_load_from_dict_oci_mount_parses():
     assert mount.target == "/"
     assert mount.pull == "newer"
     assert mount.persist is True
+    assert mount.reset is True
     assert mount.platform == "linux/amd64"
 
 
@@ -955,6 +957,14 @@ def test_load_from_dict_oci_persist_must_be_boolean():
         )
 
 
+def test_load_from_dict_oci_reset_must_be_boolean():
+    """oci reset must be a boolean."""
+    with pytest.raises(ConfigValidationError, match="'reset' must be a boolean"):
+        ConfigLoader().load_from_dict(
+            {"name": "test", "mounts": [{"image": "ubuntu", "target": "/", "type": "oci", "reset": "yes"}]}
+        )
+
+
 def test_load_from_dict_oci_platform_must_be_string():
     """oci platform must be a non-empty string."""
     with pytest.raises(ConfigValidationError, match="'platform' must be"):
@@ -976,6 +986,10 @@ def test_load_from_dict_oci_fields_rejected_on_other_types():
     with pytest.raises(ConfigValidationError, match="only valid for 'oci'"):
         ConfigLoader().load_from_dict(
             {"name": "test", "mounts": [{"target": "/data", "type": "bind", "persist": True}]}
+        )
+    with pytest.raises(ConfigValidationError, match="only valid for 'oci'"):
+        ConfigLoader().load_from_dict(
+            {"name": "test", "mounts": [{"target": "/data", "type": "bind", "reset": True}]}
         )
 
 

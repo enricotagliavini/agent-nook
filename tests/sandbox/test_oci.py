@@ -51,9 +51,9 @@ def _reset_oci_state():
     oci._cleanup_registered = False
 
 
-def _oci_mount(image="ubuntu:24.04", pull=None, platform=None, persist=True):
+def _oci_mount(image="ubuntu:24.04", pull=None, platform=None, persist=True, reset=False):
     """Build an ``oci`` Mount for materialize() (validation already done by loader)."""
-    return Mount(image=image, pull=pull, platform=platform, persist=persist, type="oci")
+    return Mount(image=image, pull=pull, platform=platform, persist=persist, reset=reset, type="oci")
 
 
 def _fake_run(stdout="", returncode=0, stderr=""):
@@ -491,6 +491,47 @@ def test_materialize_newer_offline_no_cache_errors(tmp_path, monkeypatch):
     monkeypatch.setattr(oci.subprocess, "run", _fake_run(returncode=1, stderr="offline"))
     with pytest.raises(oci.OCIError, match="not cached"):
         oci.materialize(_oci_mount("ubuntu:24.04", pull="newer"), cache_dir=str(tmp_path))
+
+
+def test_materialize_reset_discards_overlay_keeps_image(tmp_path, monkeypatch):
+    """reset=True removes upper/ and work/ but keeps the cached lower/ (no network)."""
+    image_dir = tmp_path / "oci" / "ubuntu_24_04"
+    (image_dir / "lower").mkdir(parents=True)
+    (image_dir / "lower" / "keep.txt").write_bytes(b"image")
+    (image_dir / "upper").mkdir()
+    (image_dir / "upper" / "stale.txt").write_bytes(b"stale")
+    (image_dir / "work").mkdir()
+    oci._write_meta(image_dir, "ubuntu:24.04", "sha256:cached", None)
+    monkeypatch.setattr(oci.subprocess, "run", _blocking_run)
+
+    lower, upper, work = oci.materialize(_oci_mount("ubuntu:24.04", pull="never", reset=True), cache_dir=str(tmp_path))
+
+    assert Path(lower).name == "lower"
+    assert (image_dir / "lower" / "keep.txt").read_bytes() == b"image"  # cached image kept
+    assert not (image_dir / "upper").exists()  # overlay discarded
+    assert not (image_dir / "work").exists()  # work dir discarded
+
+
+def test_materialize_reset_false_keeps_overlay(tmp_path, monkeypatch):
+    """reset=False (default) leaves the existing overlay untouched."""
+    image_dir = tmp_path / "oci" / "ubuntu_24_04"
+    (image_dir / "lower").mkdir(parents=True)
+    (image_dir / "upper").mkdir()
+    (image_dir / "work").mkdir()
+    oci._write_meta(image_dir, "ubuntu:24.04", "sha256:cached", None)
+    monkeypatch.setattr(oci.subprocess, "run", _blocking_run)
+
+    oci.materialize(_oci_mount("ubuntu:24.04", pull="never", reset=False), cache_dir=str(tmp_path))
+
+    assert (image_dir / "upper").exists()  # overlay kept
+    assert (image_dir / "work").exists()  # work dir kept
+
+
+def test_materialize_reset_no_cache_is_noop(tmp_path, monkeypatch):
+    """reset with no cached image is a harmless no-op; the normal error still applies."""
+    monkeypatch.setattr(oci.subprocess, "run", _blocking_run)
+    with pytest.raises(oci.OCIError, match="not cached"):
+        oci.materialize(_oci_mount("ubuntu:24.04", pull="never", reset=True), cache_dir=str(tmp_path))
 
 
 def test_materialize_removes_staging_after_publish(tmp_path, monkeypatch):
