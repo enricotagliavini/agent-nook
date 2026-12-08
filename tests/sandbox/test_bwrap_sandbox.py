@@ -15,8 +15,10 @@ import pytest
 
 sys.path.insert(0, "src")
 
+from agent_nook.config.config import Mount
 from agent_nook.config.loader import ConfigLoader
 from agent_nook.sandbox import BwrapSandbox
+from agent_nook.sandbox import oci
 from agent_nook.sandbox.bwrap_sandbox import _stdio_stub_host_path
 
 
@@ -573,3 +575,60 @@ def test_run_overlay_shared_workdir_between_mounts_errors(tmp_path, monkeypatch)
     )
     with pytest.raises(RuntimeError, match="more than one overlay mount"):
         BwrapSandbox(config).run(["echo", "hi"])
+
+
+def test_run_materializes_oci_mount_before_bwrap(tmp_path, monkeypatch):
+    """run() materializes the oci mount (emitting overlay args) before bwrap runs."""
+    # Isolate: a real oci.cleanup()/sweep() is a no-op on an empty cache dir.
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    mount_ref = {}
+
+    def _materialize(m, **kw):
+        mount_ref["mount"] = m
+        return ("/img-lower", "/img-upper", "/img-work")
+
+    monkeypatch.setattr(oci, "materialize", _materialize)
+    calls = _mock_bwrap(monkeypatch)
+
+    config = ConfigLoader().set(
+        {
+            "name": "test",
+            "mounts": [{"image": "ubuntu:24.04", "type": "oci", "persist": True}],
+        }
+    )
+    result = BwrapSandbox(config).run(["echo", "hi"])
+
+    assert result.success
+    # materialize was invoked with the oci mount from the config.
+    assert mount_ref["mount"].image == "ubuntu:24.04"
+    # Its returned lower/upper/work flow into the bwrap command as an overlay.
+    cmd = calls[0]
+    assert ["--overlay-src", "/img-lower", "--overlay", "/img-upper", "/img-work", "/"] in [
+        cmd[i : i + 6] for i in range(len(cmd) - 5)
+    ]
+    assert "echo" in cmd
+
+
+def test_run_cleans_oci_staging_in_finally(tmp_path, monkeypatch):
+    """run() sweeps oci staging in finally, even when bwrap raises."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.setattr(oci, "materialize", lambda m, **kw: ("/img-lower", "/img-upper", "/img-work"))
+    cleaned = []
+    monkeypatch.setattr(oci, "cleanup", lambda **kw: cleaned.append(True))
+
+    def _raise(*_args, **_kwargs):
+        raise RuntimeError("bwrap failed")
+
+    monkeypatch.setattr("agent_nook.sandbox.bwrap_sandbox.subprocess.run", _raise)
+
+    config = ConfigLoader().set(
+        {
+            "name": "test",
+            "mounts": [{"image": "ubuntu:24.04", "type": "oci", "persist": True}],
+        }
+    )
+    with pytest.raises(RuntimeError, match="bwrap failed"):
+        BwrapSandbox(config).run(["echo", "hi"])
+
+    # cleanup ran in finally despite the bwrap failure.
+    assert cleaned == [True]

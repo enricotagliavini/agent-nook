@@ -343,6 +343,15 @@ class BwrapSandbox:
         finally:
             secrets_bundle.cleanup()
             orchestrator.stop()
+            # OCI mounts materialize transient staging under the cache while
+            # building the command above; sweep it as a backstop so a failed
+            # or interrupted run leaves nothing behind. The oci module already
+            # removes its own staging after each materialization, so this is a
+            # harmless, idempotent sweep (skipped when there are no oci mounts).
+            if any(m.type.lower().strip() == "oci" for m in self._config.mounts):
+                from agent_nook.sandbox import oci
+
+                oci.cleanup()
 
         return SandboxResult(
             success=result.returncode == 0,
