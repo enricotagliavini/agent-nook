@@ -170,6 +170,20 @@ def main() -> int:
         help="Read-only bind mount host SRC to sandbox DEST, skipping the mount if SRC does not exist (repeat for multiple)",
     )
     run_parser.add_argument(
+        "--mount",
+        action="append",
+        default=[],
+        metavar="IMAGE",
+        help="Add an OCI-image root mount (IMAGE is the OCI reference: docker://, oci:, or file:; repeat for multiple)",
+    )
+    run_parser.add_argument(
+        "--pull",
+        choices=["never", "newer"],
+        default=None,
+        metavar="POLICY",
+        help="Pull policy for oci mounts: never (use cache only) or newer (auto-pull when the image digest changed; overrides config)",
+    )
+    run_parser.add_argument(
         "--overlay-src",
         action=_OverlayOpAction,
         op="overlay-src",
