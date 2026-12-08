@@ -45,10 +45,10 @@ from agent_nook.sandbox import oci
 def _reset_oci_state():
     """Reset module-level staging/cleanup state before and after each test."""
     oci._STAGING_DIRS.clear()
-    oci._cleanup_registered = False
+    oci._CLEANUP_REGISTERED = False
     yield
     oci._STAGING_DIRS.clear()
-    oci._cleanup_registered = False
+    oci._CLEANUP_REGISTERED = False
 
 
 def _oci_mount(image="ubuntu:24.04", pull=None, platform=None, persist=True, reset=False):
@@ -630,3 +630,41 @@ def test_unregister_staging(tmp_path):
 
     assert staging.exists()  # no longer tracked
     assert set() == oci._STAGING_DIRS
+
+
+def test_ensure_cleanup_handlers_registers_once_and_toggles_flag(tmp_path, monkeypatch):
+    """_register_staging drives the real handler registration without a NameError.
+
+    Guards against a regression where ``_ensure_cleanup_handlers`` referenced a
+    lowercase ``_cleanup_registered`` name that did not exist, raising
+    ``NameError`` on the real pull path (the unit tests previously passed only
+    because a fixture set the wrong attribute). We do *not* monkeypatch the flag
+    itself; we only stub the platform calls so no real handler is installed.
+    """
+    called = {"atexit": 0, "sigint": False, "sigterm": False}
+    monkeypatch.setattr(atexit, "register", lambda fn: called.__setitem__("atexit", called["atexit"] + 1))
+
+    def _fake_signal(sig, _fn):
+        if sig == signal.SIGINT:
+            called["sigint"] = True
+        if sig == signal.SIGTERM:
+            called["sigterm"] = True
+
+    monkeypatch.setattr(signal, "signal", _fake_signal)
+
+    staging = tmp_path / "staging" / "uuid1"
+    (staging / "layout").mkdir(parents=True)
+
+    assert oci._CLEANUP_REGISTERED is False
+    oci._register_staging(staging)  # must not raise NameError
+
+    assert oci._CLEANUP_REGISTERED is True
+    assert called["atexit"] == 1
+    assert called["sigint"] is True
+    assert called["sigterm"] is True
+
+    # A second registration is a no-op (handlers stay registered once).
+    staging2 = tmp_path / "staging" / "uuid2"
+    (staging2 / "layout").mkdir(parents=True)
+    oci._register_staging(staging2)
+    assert called["atexit"] == 1

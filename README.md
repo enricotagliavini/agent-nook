@@ -15,7 +15,7 @@ Unlike full container systems (podman, docker, apptainer), this is:
 - **No dedicated image required** — sandbox starts from the host filesystem
 - **No root required** — works with unprivileged users
 - **Lightweight & fast** — minimal overhead, no daemon required
-- **Easy to install** — python based, nearly zero dependencies (Python + PyYAML), pip or pipx install
+- **Easy to install** — python based, minimal dependencies (Python + PyYAML + zstandard), pip or pipx install
 - **No online services interaction** — it doesn't need to download recipes or templates online. Should be simple enough to setup the configuration from the examples
 
 This project has similarities and shares many goal with the following projects, which you can consider as alternative is you wish:
@@ -69,7 +69,7 @@ agent-nook run echo hello from sandbox
 | Runtime | None | bwrap has no background service |
 | Config format | YAML | Human-readable, standard for config files |
 | Logging | `logging` module + XDG | Standard library, no dependencies |
-| Language | Python 3.10+ | Type hints, dataclasses, modern features |
+| Language | Python 3.12+ | Type hints, dataclasses, modern features |
 
 ## How it works
 
@@ -293,7 +293,7 @@ agent-nook logs -F -n 100
 | `--ro-overlay DEST` | Read-only overlayfs mount from at least two preceding `--overlay-src` layers (repeat for multiple) |
 | `--tmp-overlay DEST` | Overlayfs mount from preceding `--overlay-src` layers with non-persistent writes (repeat for multiple) |
 | `--overlay-src SRC` | Lower layer for the next `--overlay`/`--ro-overlay`/`--tmp-overlay` (repeat for multiple) |
-| `--oci-image REF` | Run the sandbox with this OCI image as the root (`REF` is `docker://`, `oci:`, or `file:`); materialized as a read-only root with a writable overlay on top (set `platform`/`persist` in the config file) |
+| `--oci-image REF` | Run the sandbox with this OCI image as the root (`REF` is `docker://`, `oci:`, or `file:`); materialized as a read-only root with a writable overlay on top (set `platform`/`persist`/`reset` in the config file). Wins over any "/" mount in the config file; there is only one root. |
 | `--pull POLICY` | Pull policy for oci mounts: `never` (use cache only) or `newer` (auto-pull when the image digest changed; overrides config) |
 | `--env KEY=VALUE` | Set environment variable (repeat for multiple) |
 | `--unset-env KEY` | Unset environment variable (repeat for multiple) |
@@ -453,12 +453,43 @@ mounts:
 
 # OCI image as the read-only root, with a writable overlay on top (the image
 # is materialized into the cache and never modified). `pull` defaults to
-# "never"; `persist` defaults to true (persistent overlay). `target` is
-# optional and defaults to "/" (the image is the whole root).
+# "never"; `persist` defaults to true (persistent overlay); `reset` defaults
+# to false. `target` is optional and defaults to "/" (the image is the whole
+# root). An OCI image is the whole sandbox root, so there is only one: if the
+# config also mounts "/" (e.g. `ro-bind / /`) an `oci` mount wins and the
+# other "/" mount is discarded; a CLI `--oci-image` wins over any config "/".
   - image: ubuntu:24.04
     type: oci
     pull: newer
     persist: true
+    platform: linux/amd64
+    reset: false
+
+# Pull policy:
+#   pull: never  (default) — never contact the registry; use the cached image,
+#                error if it is not cached.
+#   pull: newer  — resolve the image digest (network); if it changed since the
+#                last materialization, re-pull and re-extract; otherwise reuse
+#                the cache.
+# Persist:
+#   persist: true  (default) — the writable overlay (upper/) persists across
+#                runs, so writes survive; it is discarded only when the image
+#                digest changes.
+#   persist: false — the writable overlay is a transient tmpfs, discarded on
+#                exit.
+# Reset:
+#   reset: false (default) — keep the persistent overlay between runs.
+#   reset: true  — discard the persistent overlay (upper/ and work/) before the
+#                pull policy runs, starting clean from the cached image next
+#                time (no re-pull needed).
+# Platform:
+#   platform: optional OCI platform, e.g. "linux/amd64" (default: host).
+#
+# The image is fetched and merged by **skopeo** (a system binary, like
+# bubblewrap — install it to use OCI images) and Python's tarfile; the merged
+# rootfs is cached under `$XDG_CACHE_HOME/agent-nook/oci/<ref>/`
+# (default `~/.cache/agent-nook/oci/<ref>/`). The persistent overlay
+# upper/work dirs also live there and are managed by agent-nook.
 ```
 
 CLI equivalents:
@@ -475,7 +506,7 @@ CLI equivalents:
 - `--ro-overlay DEST` → `type: ro-overlay`
 - `--tmp-overlay DEST` → `type: tmp-overlay`
 - `--overlay-src SRC` → an entry in `overlay-src` of the next overlay mount
-- `--oci-image REF` → `type: oci` with `image: REF` (the OCI reference: `docker://`, `oci:`, or `file:`). An OCI image becomes the sandbox root with a writable overlay on top; it is a single value (there is only one root). Set `platform`/`persist` in the config file; override the pull policy with `--pull`.
+- `--oci-image REF` → `type: oci` with `image: REF` (the OCI reference: `docker://`, `oci:`, or `file:`). An OCI image becomes the sandbox root with a writable overlay on top; it is a single value (there is only one root). Set `platform`/`persist`/`reset` in the config file; override the pull policy with `--pull`. A `--oci-image` on the command line wins over any "/" mount in the config file.
 
 Overlay mounts require a bubblewrap with overlay support (≥ 0.4.0) and, for
 multi-layer unions, a Linux kernel ≥ 4.0. Layer order: `overlay-src` entries
@@ -752,8 +783,9 @@ Bubblewrap is the same technology behind Flatpak. It's a single binary that appl
 
 ### Prerequisites
 
-- Python 3.10 or newer
+- Python 3.12 or newer
 - bubblewrap (install via `dnf install bubblewrap`, `apt install bubblewrap`, `pip install bubblewrap-bin` or download from the [bubblewrap github releases](https://github.com/containers/bubblewrap/releases))
+- **skopeo** (install via `dnf install skopeo`, `apt install skopeo`, or `pip install skopeo-bin`) — only required if you use OCI images (`oci` mounts / `--oci-image`); it fetches and merges the image into the cache. Python's `zstandard` library is required for zstd-compressed OCI layers.
 
 ### Setting up development
 
@@ -773,7 +805,7 @@ pip install -e ".[dev]"
 
 A GitHub Actions workflow (`.github/workflows/tests.yml`) runs on every push and pull request:
 
-- **`test`** — full test suite (`./run_tests.sh`) across a Python 3.10–3.14 matrix on `ubuntu-latest` runners. Integration tests launch real sandboxes, so the job installs `bubblewrap` and lifts Ubuntu 24.04's default AppArmor restriction on unprivileged user namespaces (`kernel.apparmor_restrict_unprivileged_userns=0`).
+- **`test`** — full test suite (`./run_tests.sh`) across a Python 3.12–3.14 matrix on `ubuntu-latest` runners. Integration tests launch real sandboxes, so the job installs `bubblewrap` and `skopeo` and lifts Ubuntu 24.04's default AppArmor restriction on unprivileged user namespaces (`kernel.apparmor_restrict_unprivileged_userns=0`).
 - **`lint`** — `./run_lint.sh --check` (ruff lint + format verification).
 
 ## License

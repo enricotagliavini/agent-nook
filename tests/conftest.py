@@ -109,6 +109,24 @@ def _install_pipx_into_shared(wheel_dir: Path) -> None:
         raise AssertionError(f"pipx install failed:\n  stdout: {result.stdout}\n  stderr: {result.stderr}")
 
 
+def _clean_cache_dir(cache_dir: Path) -> None:
+    """Best-effort removal of an isolated OCI cache dir.
+
+    overlayfs remounts its workdir as mode 0000 (internal-only); after
+    bwrap unmounts, that empty but unreadable dir remains, which
+    ``shutil.rmtree`` cannot recurse into (EACCES, reported as ENOTEMPTY).
+    Walk bottom-up and relax perms on anything reachable before the final
+    rmtree so teardown is clean.
+    """
+    for root, dirs, files in os.walk(cache_dir, topdown=False, onerror=lambda exc: None):
+        for name in (*dirs, *files):
+            try:
+                os.chmod(os.path.join(root, name), 0o777)
+            except OSError:
+                pass
+    shutil.rmtree(cache_dir, ignore_errors=True)
+
+
 def _ensure_shared_artifacts() -> None:
     """Build the wheel and install pipx ONCE per run, guarded by a lock.
 
@@ -143,8 +161,13 @@ def built_wheel() -> Path:
 
 
 @pytest.fixture(scope="session")
-def pipx_test_env() -> tuple[Path, Path, dict]:
+def pipx_test_env(xdg_config_dir: Path) -> tuple[Path, Path, dict]:
     """Shared pipx environment, installed once (lock-guarded) in the shared dir.
+
+    Depends on ``xdg_config_dir`` so the isolated ``XDG_CACHE_HOME`` (and the
+    other XDG env vars) are set into ``os.environ`` before the subprocess env
+    is captured below — the installed ``agent-nook`` binary must see the same
+    isolated cache the tests reason about.
 
     Returns ``(pipx_home, pipx_bin, env)`` for every integration test in this
     process. The venv and binary are shared read-only across all workers —
@@ -186,6 +209,12 @@ def xdg_config_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     temp_config_dir = tmp_path_factory.mktemp("xdg_config") / "config"
     temp_state_dir = tmp_path_factory.mktemp("xdg_state") / "state"
     temp_runtime_dir = tmp_path_factory.mktemp("xdg_runtime")
+    # The OCI cache lives outside pytest's tmp_path (a standalone mkdtemp):
+    # bwrap's overlayfs leaves a mode-0000 work dir behind, which
+    # shutil.rmtree cannot recurse into, so letting pytest clean it would
+    # spew "Directory not empty" warnings. We own its lifecycle here and
+    # remove it deterministically in the teardown below.
+    temp_cache_dir = Path(tempfile.mkdtemp(prefix="agent-nook-oci-cache-"))
     # Create the agent-nook subdirectory for config (XDG-compliant)
     agent_nook_config_dir = temp_config_dir / "agent-nook"
     temp_config_dir.mkdir(parents=True, exist_ok=True)
@@ -203,8 +232,18 @@ def xdg_config_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     os.environ["XDG_CONFIG_HOME"] = str(temp_config_dir)
     os.environ["XDG_STATE_HOME"] = str(temp_state_dir)
     os.environ["XDG_RUNTIME_DIR"] = str(temp_runtime_dir)
+    # Isolate the OCI image cache (and anything else honoring XDG_CACHE_HOME)
+    # so integration tests never touch the real ~/.cache and never share a
+    # cache across workers.
+    os.environ["XDG_CACHE_HOME"] = str(temp_cache_dir)
 
-    return agent_nook_config_dir
+    yield agent_nook_config_dir
+
+    # Remove the isolated cache. overlayfs remounts its workdir as mode 0000
+    # (internal-only); after bwrap unmounts that empty but unreadable dir
+    # remains, which shutil.rmtree cannot recurse into. Relax perms on
+    # anything reachable, then rmtree.
+    _clean_cache_dir(temp_cache_dir)
 
 
 @pytest.fixture(scope="session")

@@ -546,10 +546,10 @@ def _unregister_staging(staging_dir: Path) -> None:
 
 def _ensure_cleanup_handlers() -> None:
     """Register SIGINT/SIGTERM + atexit cleanup handlers (once)."""
-    global _cleanup_registered
-    if _cleanup_registered:
+    global _CLEANUP_REGISTERED
+    if _CLEANUP_REGISTERED:
         return
-    _cleanup_registered = True
+    _CLEANUP_REGISTERED = True
 
     def _on_signal(signum, _frame):
         _log().debug("received signal %s; cleaning up in-progress OCI staging", signum)

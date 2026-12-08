@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.12", "3.13", "3.14"]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -29,10 +29,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
 
-      - name: Install bubblewrap
+      - name: Install bubblewrap and skopeo
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap
+          sudo apt-get install -y bubblewrap skopeo
           # Ubuntu 24.04 blocks unprivileged user namespaces by default
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 

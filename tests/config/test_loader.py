@@ -692,7 +692,12 @@ def test_load_with_overrides_oci_image_coexists_with_config_mounts(tmp_path):
 
 
 def test_load_with_overrides_pull_override_applies_to_oci_mounts(tmp_path):
-    """--pull overrides the pull policy on both config and --oci-image oci mounts."""
+    """--pull overrides the pull policy on the oci mount left after --oci-image wins the root.
+
+    A config oci mount and a CLI --oci-image both target `/`, so only one root
+    can survive; the CLI image wins (CLI overrides config). --pull then applies
+    to that single oci mount.
+    """
     config_file = tmp_path / "sandbox.yaml"
     config_file.write_text(
         "name: test\nmounts:\n  - type: oci\n    image: docker://alpine:3.19\n    pull: never\n",
@@ -705,8 +710,42 @@ def test_load_with_overrides_pull_override_applies_to_oci_mounts(tmp_path):
     )
 
     oci_mounts = sorted((m for m in config.mounts if m.type == "oci"), key=lambda m: m.image)
-    assert [m.image for m in oci_mounts] == ["docker://alpine:3.19", "docker://ubuntu:24.04"]
+    # The config oci root was discarded; only the CLI image remains as root.
+    assert [m.image for m in oci_mounts] == ["docker://ubuntu:24.04"]
     assert all(m.pull == "newer" for m in oci_mounts)
+
+
+def test_load_with_overrides_oci_image_replaces_config_root(tmp_path):
+    """A CLI --oci-image discards a config oci root (single-root invariant)."""
+    config_file = tmp_path / "sandbox.yaml"
+    config_file.write_text(
+        "name: test\nmounts:\n  - type: oci\n    image: docker://alpine:3.19\n    pull: never\n",
+        encoding="utf-8",
+    )
+
+    config = ConfigLoader().load_with_overrides(
+        _make_run_args(oci_image="docker://ubuntu:24.04"), path=str(config_file)
+    )
+
+    oci_mounts = sorted((m for m in config.mounts if m.type == "oci"), key=lambda m: m.image)
+    assert [m.image for m in oci_mounts] == ["docker://ubuntu:24.04"]
+
+
+def test_load_with_overrides_oci_image_discards_config_ro_bind_root(tmp_path):
+    """A CLI --oci-image discards a config ro-bind / root (single-root invariant)."""
+    config_file = tmp_path / "sandbox.yaml"
+    config_file.write_text(
+        "name: test\nmounts:\n  - source: /\n    target: /\n    type: ro-bind\n",
+        encoding="utf-8",
+    )
+
+    config = ConfigLoader().load_with_overrides(
+        _make_run_args(oci_image="docker://alpine:3.19"), path=str(config_file)
+    )
+
+    types = [m.type for m in config.mounts]
+    assert types.count("oci") == 1
+    assert "ro-bind" not in types
 
 
 def test_load_with_overrides_pull_only_touches_oci_mounts(tmp_path):
@@ -999,3 +1038,103 @@ def test_load_from_dict_oci_upper_rejected():
         ConfigLoader().load_from_dict(
             {"name": "test", "mounts": [{"image": "ubuntu", "target": "/", "type": "oci", "upper": "/data/upper"}]}
         )
+
+
+def test_load_from_dict_oci_mount_wins_over_ro_bind_root():
+    """An oci mount on `/` discards a config `ro-bind / /` (the host root wins otherwise)."""
+    config = ConfigLoader().load_from_dict(
+        {
+            "name": "test",
+            "mounts": [
+                {"source": "/", "target": "/", "type": "ro-bind"},
+                {"image": "alpine:3.19", "target": "/", "type": "oci"},
+            ],
+        }
+    )
+    # Exactly one `/` mount remains, and it is the oci mount (dropped the ro-bind).
+    root_mounts = [m for m in config.mounts if m.target == "/"]
+    assert len(root_mounts) == 1
+    assert root_mounts[0].type == "oci"
+    assert root_mounts[0].image == "alpine:3.19"
+
+
+def test_load_from_dict_oci_mount_wins_over_ro_bind_root_precedence():
+    """The oci mount wins even when it appears before the config `ro-bind / /`."""
+    config = ConfigLoader().load_from_dict(
+        {
+            "name": "test",
+            "mounts": [
+                {"image": "alpine:3.19", "target": "/", "type": "oci"},
+                {"source": "/", "target": "/", "type": "ro-bind"},
+            ],
+        }
+    )
+    root_mounts = [m for m in config.mounts if m.target == "/"]
+    assert len(root_mounts) == 1
+    assert root_mounts[0].type == "oci"
+
+
+def test_load_from_dict_oci_mount_with_implicit_root_wins():
+    """An oci mount with no target (defaults to `/`) also wins over a `ro-bind / /`."""
+    config = ConfigLoader().load_from_dict(
+        {
+            "name": "test",
+            "mounts": [
+                {"source": "/", "target": "/", "type": "ro-bind"},
+                {"image": "alpine:3.19", "type": "oci"},
+            ],
+        }
+    )
+    # An oci mount with no target still claims the root (mirrors `_is_root`).
+    root_mounts = [m for m in config.mounts if m.type == "oci" or m.target == "/"]
+    assert len(root_mounts) == 1
+    assert root_mounts[0].type == "oci"
+    assert root_mounts[0].target is None
+
+
+def test_load_from_dict_multiple_roots_keeps_first_when_no_oci():
+    """Without an oci mount, a second `/` mount discards the earlier one (first wins)."""
+    config = ConfigLoader().load_from_dict(
+        {
+            "name": "test",
+            "mounts": [
+                {"source": "/host", "target": "/", "type": "ro-bind"},
+                {"source": "/other", "target": "/", "type": "bind"},
+            ],
+        }
+    )
+    root_mounts = [m for m in config.mounts if m.target == "/"]
+    assert len(root_mounts) == 1
+    assert root_mounts[0].source == "/host"
+    assert root_mounts[0].type == "ro-bind"
+
+
+def test_load_from_dict_single_root_unchanged():
+    """A single `/` mount is left untouched (no resolution needed)."""
+    config = ConfigLoader().load_from_dict(
+        {
+            "name": "test",
+            "mounts": [
+                {"source": "/host", "target": "/", "type": "ro-bind"},
+                {"source": "/data", "target": "/data", "type": "bind"},
+            ],
+        }
+    )
+    root_mounts = [m for m in config.mounts if m.target == "/"]
+    assert len(root_mounts) == 1
+    assert root_mounts[0].source == "/host"
+
+
+def test_load_from_dict_no_root_unchanged():
+    """A config with no `/` mount is returned unchanged (no resolution needed)."""
+    config = ConfigLoader().load_from_dict(
+        {
+            "name": "test",
+            "mounts": [
+                {"source": "/data", "target": "/data", "type": "bind"},
+                {"source": "/other", "target": "/other", "type": "bind"},
+            ],
+        }
+    )
+    root_mounts = [m for m in config.mounts if m.target == "/"]
+    assert root_mounts == []

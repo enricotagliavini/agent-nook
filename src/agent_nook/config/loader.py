@@ -331,11 +331,17 @@ class ConfigLoader:
         # (docker://, oci:, or file:). Emitted as a raw dict so _parse_mounts
         # validates it through the same pipeline as a config-file entry. An
         # OCI image is the whole sandbox root, so this is a single value:
-        # there can be only one root. platform/persist/reset are set in the
-        # config file; the pull policy is overridden per run with --pull.
+        # there can be only one root. A run's --oci-image therefore discards
+        # any config-provided root (an oci mount or a ro-bind /) so the CLI
+        # image unambiguously wins (CLI overrides config: the run uses a
+        # different / than the config file specified). platform/persist/reset
+        # are set in the config file; the pull policy is overridden per run
+        # with --pull.
         oci_image = getattr(args, "oci_image", None)
         if oci_image:
-            result.setdefault("mounts", []).append({"type": "oci", "image": oci_image})
+            mounts = result.get("mounts", [])
+            result["mounts"] = [m for m in mounts if not (isinstance(m, dict) and (m.get("target") in (None, "/")))]
+            result["mounts"].append({"type": "oci", "image": oci_image})
 
         # --pull POLICY overrides the pull policy for every oci mount (config
         # or --oci-image). never = use the cache only; newer = auto-pull when the
@@ -769,7 +775,49 @@ class ConfigLoader:
                         raise ConfigValidationError(f"mount[{i}]: '{key}' is only valid for 'oci' mounts, got type '{mount_type}'")
 
             validated_mounts.append(Mount(**mount))
+
+        # An `oci` mount materializes an image as the entire sandbox root: it
+        # cannot share `/` with another mount. A second `/` mount (e.g. the
+        # default `ro-bind / /`, or one appended by `--oci-image`) is applied
+        # after the overlay and would shadow the image (the host root wins).
+        # When more than one mount targets `/`, keep a single one — the `oci`
+        # mount if any, otherwise the first — so an OCI image is unambiguously
+        # the root.
+        validated_mounts = self._resolve_single_root(validated_mounts)
         return validated_mounts
+
+    @staticmethod
+    def _resolve_single_root(mounts: list[Mount]) -> list[Mount]:
+        """Ensure at most one mount targets `/`, with an `oci` mount winning.
+
+        An `oci` mount is the whole sandbox root and cannot share `/` with
+        another mount: a second `/` mount is applied after the overlay on the
+        bwrap command line and would shadow the materialized image (the host
+        root would win). When more than one mount targets `/`, this keeps a
+        single one — the `oci` mount if any is present, otherwise the first —
+        and drops the rest. Mounts that do not target `/` are unchanged.
+
+        An `oci` mount defaults its target to `/` (the whole root); a missing
+        ``target`` therefore also counts as claiming the root, matching how
+        :meth:`Mount.build` resolves it.
+
+        Args:
+            mounts: The parsed mount list.
+
+        Returns:
+            The same list with at most one `/` mount retained.
+        """
+
+        def _is_root(m: Mount) -> bool:
+            if m.type == "oci":
+                return (m.target or "/") == "/"
+            return (m.target or "") == "/"
+
+        root_mounts = [m for m in mounts if _is_root(m)]
+        if len(root_mounts) <= 1:
+            return mounts
+        keep = next((m for m in root_mounts if m.type == "oci"), root_mounts[0])
+        return [m for m in mounts if not _is_root(m)] + [keep]
 
     def _ensure_run_mount(self, mounts: list[Mount]) -> list[Mount]:
         """Ensure a writable tmpfs /run exists for the stdio socket/stub wiring.

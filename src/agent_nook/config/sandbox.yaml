@@ -177,6 +177,9 @@ mounts:
   # writable layer and the original image is never touched. `workdir` must be
   # on the same filesystem as `upper`.
   #
+  # skopeo is a required system binary (like bubblewrap) for OCI mounts: install
+  # it via `dnf install skopeo`, `apt install skopeo` or `pip install skopeo-bin`.
+  #
   #   image:      required. OCI reference, e.g. "docker://alpine:3.19",
   #               "ubuntu:24.04" (docker:// implied) or "oci:/path/to/layout".
   #   pull:       optional. "never" (default: never contact the registry,
@@ -185,12 +188,22 @@ mounts:
   #   persist:    optional. true (default) → persistent overlay (writes survive
   #               across runs, discarded only when the image digest changes);
   #               false → transient tmpfs overlay (writes discarded on exit).
+  #   reset:      optional. false (default) → keep the persistent overlay
+  #               between runs; true → discard the persistent overlay (upper/
+  #               and work/) before the pull policy runs, starting clean from
+  #               the cached image next time (no re-pull needed).
   #   platform:   optional. OCI platform, e.g. "linux/amd64" (default: host).
+  #
+  # An OCI image is the whole sandbox root, so there is only one: an `oci`
+  # mount wins over a config `ro-bind / /`, and a CLI `--oci-image` wins over
+  # any "/" mount in the config file (the other "/" mount is discarded).
   #
   # - image: ubuntu:24.04
   #   type: oci
   #   pull: newer
   #   persist: true
+  #   reset: false
+  #   platform: linux/amd64
   #
   # `target` is optional and defaults to "/" (the image is the whole root).
   #
