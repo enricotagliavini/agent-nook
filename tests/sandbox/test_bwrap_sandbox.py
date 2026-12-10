@@ -609,6 +609,34 @@ def test_run_materializes_oci_mount_before_bwrap(tmp_path, monkeypatch):
     assert "echo" in cmd
 
 
+def test_run_forwards_quiet_to_materialize(tmp_path, monkeypatch):
+    """run() passes the constructor's quiet flag down to materialize (pull progress)."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    seen = {}
+
+    def _materialize(m, **kw):
+        seen["quiet"] = kw.get("quiet")
+        return ("/img-lower", "/img-upper", "/img-work")
+
+    monkeypatch.setattr(oci, "materialize", _materialize)
+    _mock_bwrap(monkeypatch)
+
+    config = ConfigLoader().set(
+        {
+            "name": "test",
+            "mounts": [{"image": "ubuntu:24.04", "type": "oci", "persist": True}],
+        }
+    )
+    # quiet=True (show skopeo progress) must propagate to materialize.
+    BwrapSandbox(config, quiet=True).run(["echo", "hi"])
+    assert seen["quiet"] is True
+
+    # Default (no quiet) stays silent.
+    seen.clear()
+    BwrapSandbox(config).run(["echo", "hi"])
+    assert seen["quiet"] is False
+
+
 def test_run_cleans_oci_staging_in_finally(tmp_path, monkeypatch):
     """run() sweeps oci staging in finally, even when bwrap raises."""
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))

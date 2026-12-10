@@ -66,9 +66,10 @@ def test_builder_oci_materialize_called_with_mount_and_paths(monkeypatch):
     mount = Mount(image="ubuntu:24.04", type="oci", persist=True)
     seen = {}
 
-    def _materialize(m, cache_dir=None, pull=None, reset=None):
+    def _materialize(m, cache_dir=None, pull=None, reset=None, quiet=True):
         seen["mount"] = m
         seen["reset"] = reset
+        seen["quiet"] = quiet
         return ("/img-lower", "/img-upper", "/img-work")
 
     monkeypatch.setattr(oci, "materialize", _materialize)
@@ -80,6 +81,8 @@ def test_builder_oci_materialize_called_with_mount_and_paths(monkeypatch):
     assert seen["mount"].image == "ubuntu:24.04"
     # reset defaults to the mount's own value (True here — wipe by default).
     assert seen["reset"] is True
+    # quiet defaults False through the builder (silent pull) unless asked for.
+    assert seen["quiet"] is False
     # The materialized lower/upper/work flow into the bwrap command.
     assert _contains(cmd, ["--overlay-src", "/img-lower", "--overlay", "/img-upper", "/img-work", "/"])
     assert "/init" in cmd
@@ -90,15 +93,18 @@ def test_builder_oci_materialize_forwards_reset(monkeypatch):
     mount = Mount(image="ubuntu:24.04", type="oci", persist=True, reset=True)
     seen = {}
 
-    def _materialize(m, cache_dir=None, pull=None, reset=None):
+    def _materialize(m, cache_dir=None, pull=None, reset=None, quiet=True):
         seen["reset"] = reset
+        seen["quiet"] = quiet
         return ("/img-lower", "/img-upper", "/img-work")
 
     monkeypatch.setattr(oci, "materialize", _materialize)
 
-    builder.BwrapBuilder(_config(mount)).build(["/init"])
+    builder.BwrapBuilder(_config(mount)).build(["/init"], quiet=True)
 
     assert seen["reset"] is True
+    # build(quiet=True) forwards quiet through Mount.build to materialize().
+    assert seen["quiet"] is True
 
 
 def test_resolv_conf_bound_when_oci_root(monkeypatch):

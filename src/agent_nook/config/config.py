@@ -215,12 +215,18 @@ class Mount:
     # this oci mount is the sandbox root. None for non-oci mounts or before build.
     resolved_env_path: str | None = field(default=None, repr=False)
 
-    def build(self) -> list[str]:
+    def build(self, quiet: bool = True) -> list[str]:
         """Build the bwrap arguments for this mount.
 
         build() is invoked by the builder (Layer 7, build_mounts_order())
         when the bwrap command line is constructed. It validates that the
         Mount's type and fields are semantically consistent.
+
+        Args:
+            quiet: When True (the default), keep any OCI pull silent
+                (skopeo ``--quiet`` with captured output). When False, let
+                skopeo stream its per-blob pull progress report to the
+                terminal. Only affects ``oci`` mounts; ignored otherwise.
 
         Validation performed:
           - Mount type must be one of: bind, ro-bind, dev-bind, bind-try, ro-bind-try,
@@ -286,7 +292,7 @@ class Mount:
             return self._build_overlay_args(mount_type)
 
         if mount_type == "oci":
-            return self._build_oci_args()
+            return self._build_oci_args(quiet=quiet)
 
         if self.overlay_src or self.workdir is not None:
             raise ValueError(
@@ -425,7 +431,7 @@ class Mount:
 
         return args
 
-    def _build_oci_args(self) -> list[str]:
+    def _build_oci_args(self, quiet: bool = True) -> list[str]:
         """Build the bwrap arguments for an OCI-image root mount.
 
         Materializes the OCI image as a read-only lower layer and emits an
@@ -442,7 +448,9 @@ class Mount:
           - ``platform`` (optional str) and ``persist`` (bool) are accepted as-is.
 
         Args:
-            None.
+            quiet: When True (the default), keep the pull silent (skopeo
+                ``--quiet`` with captured output). When False, let skopeo stream
+                its per-blob progress report to the terminal.
 
         Returns:
             A list of bwrap CLI arguments for this mount.
@@ -472,7 +480,7 @@ class Mount:
         from agent_nook.sandbox.oci import materialize
         from agent_nook.sandbox.oci import resolve_root_path
 
-        lower, upper, work = materialize(self, reset=self.reset)
+        lower, upper, work = materialize(self, reset=self.reset, quiet=quiet)
         # Record the image's own PATH layout for the builder (root is this image).
         self.resolved_env_path = resolve_root_path(lower)
         args: list[str] = ["--overlay-src", lower]

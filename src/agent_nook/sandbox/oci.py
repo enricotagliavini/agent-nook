@@ -550,17 +550,31 @@ def _apply_whiteouts(rootfs_dir: Path, deletions: list[str], opques: list[str]) 
 # ───────────────────────────────────────────────────────────────────────────────
 # Pull / publish
 # ───────────────────────────────────────────────────────────────────────────────
-def _pull_to_layout(reference: str, layout_dir: Path) -> None:
-    """Pull ``reference`` into an OCI layout at ``layout_dir`` via ``skopeo copy``."""
+def _pull_to_layout(reference: str, layout_dir: Path, quiet: bool = True) -> None:
+    """Pull ``reference`` into an OCI layout at ``layout_dir`` via ``skopeo copy``.
+
+    Args:
+        quiet: When True (the default), pass skopeo's ``--quiet`` and capture
+            its output, keeping the pull silent. When False, omit ``--quiet``
+            and inherit the parent's stdio so skopeo's per-blob progress report
+            streams live to the terminal.
+    """
     layout_dir = Path(layout_dir)
     layout_dir.mkdir(parents=True, exist_ok=True)
-    cmd = ["skopeo", "copy", "--quiet", _skopeo_source(reference), f"oci:{layout_dir}"]
+    cmd = ["skopeo", "copy", _skopeo_source(reference), f"oci:{layout_dir}"]
+    if quiet:
+        cmd.append("--quiet")
     try:
-        proc = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=600)
+        if quiet:
+            proc = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=600)
+        else:
+            # Inherit stdio so skopeo renders its live per-blob progress report.
+            proc = subprocess.run(cmd, check=False, timeout=600)
     except FileNotFoundError as exc:
         raise OCIError("skopeo binary not found; install it (see README)") from exc
     if proc.returncode != 0:
-        raise OCIError(f"skopeo copy failed: {proc.stderr.strip() or proc.stdout.strip()}")
+        detail = proc.stderr.strip() if (quiet and proc.stderr) else f"exit code {proc.returncode}"
+        raise OCIError(f"skopeo copy failed: {detail}")
 
 
 def _publish(image_dir: Path, staging_rootfs: Path, reference: str, digest: str, platform: str | None) -> None:
@@ -657,7 +671,11 @@ def _reset_oci_state(image_dir: Path) -> None:
 
 
 def materialize(
-    mount: Mount, cache_dir: str | None = None, pull: str | None = None, reset: bool | None = None
+    mount: Mount,
+    cache_dir: str | None = None,
+    pull: str | None = None,
+    reset: bool | None = None,
+    quiet: bool = True,
 ) -> tuple[str, str, str]:
     """Materialize an OCI mount's image and return ``(lower, upper, work)`` paths.
 
@@ -682,6 +700,9 @@ def materialize(
             the cached image (``lower/``); the next run then starts clean from
             the already-cached image without re-pulling or re-extracting. A
             no-op when the image is not cached (``lower/`` absent).
+        quiet: When True (the default), keep the pull silent (skopeo ``--quiet``
+            with captured output). When False, let skopeo stream its per-blob
+            progress report to the terminal.
 
     Returns:
         A ``(lower, upper, work)`` tuple of absolute host paths for the bwrap
@@ -702,7 +723,7 @@ def materialize(
     if policy is None:
         policy = "never"
     reset_val = mount.reset if reset is None else reset
-    _materialize_core(reference, image_dir, policy=policy, platform=platform, reset=reset_val)
+    _materialize_core(reference, image_dir, policy=policy, platform=platform, reset=reset_val, quiet=quiet)
     return str(image_dir / "lower"), str(image_dir / "upper"), str(image_dir / "work")
 
 
@@ -755,6 +776,7 @@ def _materialize_core(
     policy: str,
     platform: str | None = None,
     reset: bool = False,
+    quiet: bool = True,
 ) -> bool:
     """Apply the pull policy to a cached image; return whether a pull happened.
 
@@ -785,6 +807,9 @@ def _materialize_core(
             resolve ``reset`` to a concrete value first (``materialize`` uses the
             mount's ``reset``, which defaults to ``True``; ``pull_image`` defaults
             to ``True``), so this parameter is only a conservative fallback.
+        quiet: When True (the default), keep the pull silent (skopeo ``--quiet``
+            with captured output). When False, let skopeo stream its per-blob
+            progress report to the terminal.
 
     Returns:
         ``True`` if a pull + extract + publish happened, ``False`` if the cached
@@ -836,7 +861,7 @@ def _materialize_core(
         return False
 
     if policy == "always":
-        _pull_and_extract(image_dir, reference, digest, platform)
+        _pull_and_extract(image_dir, reference, digest, platform, quiet=quiet)
         return True
 
     # policy == "newer": pull only when the digest changed, or the image is
@@ -845,11 +870,11 @@ def _materialize_core(
     if up_to_date and lower.exists():
         return False
 
-    _pull_and_extract(image_dir, reference, digest, platform)
+    _pull_and_extract(image_dir, reference, digest, platform, quiet=quiet)
     return True
 
 
-def _pull_and_extract(image_dir: Path, reference: str, digest: str, platform: str | None) -> None:
+def _pull_and_extract(image_dir: Path, reference: str, digest: str, platform: str | None, quiet: bool = True) -> None:
     """Pull to transient disk staging, extract, and publish (swap lower/)."""
     cache = image_dir.parent.parent
     staging_dir = _staging_dir(cache) / uuid.uuid4().hex
@@ -857,7 +882,7 @@ def _pull_and_extract(image_dir: Path, reference: str, digest: str, platform: st
     rootfs_dir = staging_dir / "rootfs"
     _register_staging(staging_dir)
     try:
-        _pull_to_layout(reference, layout_dir)
+        _pull_to_layout(reference, layout_dir, quiet=quiet)
         extract_merged(layout_dir, rootfs_dir, platform)
         _publish(image_dir, rootfs_dir, reference, digest, platform)
     finally:
@@ -911,6 +936,7 @@ def pull_image(
     platform: str | None = None,
     cache_dir: str | None = None,
     reset: bool | None = None,
+    quiet: bool = True,
 ) -> PullResult:
     """Pull or update an image in the local cache and return a :class:`PullResult`.
 
@@ -934,6 +960,9 @@ def pull_image(
             ``work/``) before pulling. Defaults to wiping the overlay (fresh
             start, like a container); set False to carry the overlay over when
             pulling an up-to-date image.
+        quiet: When True (the default), keep the pull silent (skopeo ``--quiet``
+            with captured output). When False, let skopeo stream its per-blob
+            progress report to the terminal.
 
     Returns:
         A :class:`PullResult` with ``action`` == ``"pulled"`` or ``"up-to-date"``.
@@ -946,7 +975,9 @@ def pull_image(
         raise OCIError(f"invalid pull policy: {policy!r} (expected one of never, newer, always)")
     target_name = _sanitize_name(name) if name else _sanitize_ref(reference)
     image_dir = cache / "oci" / target_name
-    pulled = _materialize_core(reference, image_dir, policy=policy, platform=platform, reset=True if reset is None else reset)
+    pulled = _materialize_core(
+        reference, image_dir, policy=policy, platform=platform, reset=True if reset is None else reset, quiet=quiet
+    )
     meta = _read_meta(image_dir)
     digest = meta.get("manifest_digest") if meta else None
     return PullResult(

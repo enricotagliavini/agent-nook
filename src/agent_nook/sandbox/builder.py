@@ -53,7 +53,7 @@ if TYPE_CHECKING:
 _SECRETS_DIR = "/run/secrets"
 
 
-def build_mounts_order(config: SandboxConfig) -> list[list[str]]:
+def build_mounts_order(config: SandboxConfig, quiet: bool = True) -> list[list[str]]:
     """Build a topologically-sorted list of mount arguments for the sandbox.
 
     All mount types are considered together. The result guarantees that
@@ -77,6 +77,8 @@ def build_mounts_order(config: SandboxConfig) -> list[list[str]]:
 
     Args:
         config: The SandboxConfig containing mounts.
+        quiet: When True (the default), keep any OCI pull silent. When False,
+            let skopeo stream its per-blob progress report to the terminal.
 
     Returns:
         A list of lists, where each inner list contains the bwrap arguments
@@ -95,9 +97,9 @@ def build_mounts_order(config: SandboxConfig) -> list[list[str]]:
         target = mount.target or ""
         if target in mount_args:
             # Multiple mounts target the same path — combine their args
-            mount_args[target].extend(mount.build())
+            mount_args[target].extend(mount.build(quiet=quiet))
         else:
-            mount_args[target] = mount.build()
+            mount_args[target] = mount.build(quiet=quiet)
 
     # Second pass: build dependency graph using pre-computed mount_points
     mount_points: set[str] = set(mount_args.keys())
@@ -246,6 +248,7 @@ class BwrapBuilder:
         socket_mounts: object = None,
         stdio_stub_path: str | None = None,
         secrets: SecretsBundle | None = None,
+        quiet: bool = False,
     ) -> list[str]:
         """Build the complete bwrap command line.
 
@@ -277,6 +280,10 @@ class BwrapBuilder:
                 exposure, the manifest and the ``secrets_env.py`` wrapper are
                 bind-mounted and the wrapper is prepended to the command so
                 the secrets are exported before the real command runs.
+            quiet: When True, let skopeo stream its per-blob OCI pull progress
+                report to the terminal (the run path passes this from the
+                global ``-q``/``--quiet`` flag inverted). When False (the
+                default), keep the pull silent.
 
         Returns:
             A list that can be passed directly to subprocess.run().
@@ -298,7 +305,7 @@ class BwrapBuilder:
             args.extend(["--gid", str(self._config.gid)])
 
         # Get mounts in topologically sorted order (parents before children)
-        mount_args_list = build_mounts_order(self._config)
+        mount_args_list = build_mounts_order(self._config, quiet=quiet)
 
         for mount_args in mount_args_list:
             args.extend(mount_args)

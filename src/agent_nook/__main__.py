@@ -120,6 +120,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Command to execute in the sandbox (e.g. 'python3 agent.py')",
     )
     run_parser.add_argument(
+        "--quiet",
+        dest="run_quiet",
+        action="store_true",
+        help="Suppress skopeo's per-blob pull progress report (shown by default)",
+    )
+    run_parser.add_argument(
         "--config",
         default=None,
         help="Override config file path (default: ~/.config/agent-nook/sandbox.yaml)",
@@ -290,6 +296,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Folder name for the image (else inferred from the URI as its sanitized reference)",
     )
+    image_pull_parser.add_argument(
+        "--quiet",
+        dest="pull_quiet",
+        action="store_true",
+        help="Suppress skopeo's per-blob pull progress report (shown by default)",
+    )
 
     # image list
     image_subparsers.add_parser("list", help="List cached images")
@@ -389,7 +401,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     # Run the command in the sandbox using the unified API
     try:
-        result = BwrapSandbox(config).run(command)
+        # Show skopeo's per-blob pull progress by default; suppress it when the
+        # `run --quiet` flag or the global `-q/--quiet` flag is set.
+        quiet = args.run_quiet or getattr(args, "quiet", False)
+        result = BwrapSandbox(config, quiet=quiet).run(command)
         if result.success:
             logger.info("✓ Sandbox executed successfully")
             return 0
@@ -523,8 +538,11 @@ def _cmd_image(args: argparse.Namespace) -> int:
 
 def _cmd_image_pull(args, oci, logger) -> int:
     """`image pull`: pull/update an image into the local cache."""
+    # Show skopeo's per-blob pull progress by default; suppress it when the
+    # `image pull --quiet` flag or the global `-q/--quiet` flag is set.
+    quiet = args.pull_quiet or getattr(args, "quiet", False)
     try:
-        result = oci.pull_image(args.oci_uri, name=args.name, policy=args.policy)
+        result = oci.pull_image(args.oci_uri, name=args.name, policy=args.policy, quiet=quiet)
     except oci.OCIError as exc:
         logger.error("Failed to pull image: %s", exc)
         return 1

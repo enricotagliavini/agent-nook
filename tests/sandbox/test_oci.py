@@ -200,6 +200,67 @@ def test_resolve_digest_offline_no_cache_raises(tmp_path, monkeypatch):
 
 
 # ───────────────────────────────────────────────────────────────────────────────
+# _pull_to_layout — quiet control
+# ───────────────────────────────────────────────────────────────────────────────
+def test_pull_to_layout_quiet_passes_flag_and_captures(monkeypatch, tmp_path):
+    """quiet=True: skopeo gets --quiet and output is captured (silent pull)."""
+    seen = {}
+
+    def _run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        seen["kwargs"] = kwargs
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(oci.subprocess, "run", _run)
+    layout = tmp_path / "layout"
+
+    oci._pull_to_layout("ubuntu:24.04", layout, quiet=True)
+
+    assert "--quiet" in seen["cmd"]
+    # captured (not inherited) so the parent stays silent
+    assert seen["kwargs"].get("capture_output") is True
+
+
+def test_pull_to_layout_inherits_stdio_when_not_quiet(monkeypatch, tmp_path):
+    """quiet=False: no --quiet flag and stdio is inherited (live progress)."""
+    seen = {}
+
+    def _run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        seen["kwargs"] = kwargs
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(oci.subprocess, "run", _run)
+    layout = tmp_path / "layout"
+
+    oci._pull_to_layout("ubuntu:24.04", layout, quiet=False)
+
+    assert "--quiet" not in seen["cmd"]
+    # no capture_output => subprocess inherits the parent's stdio for live bars
+    assert "capture_output" not in seen["kwargs"]
+
+
+def test_pull_to_layout_quiet_failure_reports_stderr(monkeypatch):
+    """quiet=True failure surfaces the captured stderr in the OCIError."""
+    def _run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 1, "", "denied: access forbidden")
+
+    monkeypatch.setattr(oci.subprocess, "run", _run)
+    with pytest.raises(oci.OCIError, match="denied: access forbidden"):
+        oci._pull_to_layout("ubuntu:24.04", Path("/tmp/x"), quiet=True)
+
+
+def test_pull_to_layout_non_quiet_failure_reports_exit_code(monkeypatch):
+    """quiet=False has no captured stderr, so the error reports the exit code."""
+    def _run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 1, "", "")
+
+    monkeypatch.setattr(oci.subprocess, "run", _run)
+    with pytest.raises(oci.OCIError, match="exit code 1"):
+        oci._pull_to_layout("ubuntu:24.04", Path("/tmp/x"), quiet=False)
+
+
+# ───────────────────────────────────────────────────────────────────────────────
 # _sanitize_ref
 # ───────────────────────────────────────────────────────────────────────────────
 @pytest.mark.parametrize(
@@ -458,7 +519,7 @@ def test_materialize_newer_pulls_when_digest_changes(tmp_path, monkeypatch):
 
     published = {}
 
-    def _fake_pull(image_dir2, reference, digest, platform):
+    def _fake_pull(image_dir2, reference, digest, platform, quiet=True):
         staging_rootfs = tmp_path / "staging_rootfs"
         staging_rootfs.mkdir(parents=True, exist_ok=True)
         (staging_rootfs / "f.txt").write_bytes(b"data")
@@ -569,7 +630,7 @@ def test_materialize_removes_staging_after_publish(tmp_path, monkeypatch):
     monkeypatch.setattr(
         oci,
         "_pull_to_layout",
-        lambda ref, layout_dir: Path(layout_dir).mkdir(parents=True, exist_ok=True),
+        lambda ref, layout_dir, quiet=True: Path(layout_dir).mkdir(parents=True, exist_ok=True),
     )
 
     def _fake_extract(layout_dir, rootfs_dir, platform=None):
@@ -763,7 +824,7 @@ def _publishing_pull_factory(tmp_path):
     absent cached one.
     """
 
-    def _pull(image_dir2, reference, digest, platform):
+    def _pull(image_dir2, reference, digest, platform, quiet=True):
         rootfs = tmp_path / "_staging_rootfs" / uuid.uuid4().hex
         rootfs.mkdir(parents=True)
         (rootfs / "pulled.txt").write_bytes(b"data")

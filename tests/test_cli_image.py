@@ -44,6 +44,21 @@ def test_image_pull_defaults(parser):
     assert args.policy == "newer"
     assert args.name is None
     assert args.oci_uri == "ubuntu:24.04"
+    # Pull progress is shown by default: pull_quiet defaults to False.
+    assert args.pull_quiet is False
+
+
+def test_image_pull_quiet_flag(parser):
+    """`image pull --quiet <uri>` sets pull_quiet so skopeo stays silent."""
+    args = parser.parse_args(["image", "pull", "--quiet", "docker://alpine:3.19"])
+    assert args.image_command == "pull"
+    assert args.pull_quiet is True
+
+
+def test_global_quiet_flag_sets_quiet(parser):
+    """The global `-q/--quiet` sets `quiet` (also suppresses pull progress)."""
+    args = parser.parse_args(["-q", "image", "pull", "docker://alpine:3.19"])
+    assert args.quiet is True
 
 
 def test_image_rm_parses(parser):
