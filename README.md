@@ -458,16 +458,19 @@ mounts:
 # OCI image as the read-only root, with a writable overlay on top (the image
 # is materialized into the cache and never modified). `pull` defaults to
 # "never"; `persist` defaults to true (persistent overlay); `reset` defaults
-# to false. `target` is optional and defaults to "/" (the image is the whole
-# root). An OCI image is the whole sandbox root, so there is only one: if the
-# config also mounts "/" (e.g. `ro-bind / /`) an `oci` mount wins and the
-# other "/" mount is discarded; a CLI `--oci-image` wins over any config "/".
+# to true (wipe the overlay each run). `target` is optional and defaults to
+# "/" (the image is the whole root). An OCI image is the whole sandbox root, so
+# there is only one: if the config also mounts "/" (e.g. `ro-bind / /`) an
+# `oci` mount wins and the other "/" mount is discarded; a CLI `--oci-image`
+# wins over any config "/".
   - image: ubuntu:24.04
     type: oci
     pull: newer
     persist: true
     platform: linux/amd64
-    reset: false
+    # reset defaults to true — wipe the writable overlay every run. Set
+    # reset: false to carry it over for long activities (and pull: never so an
+    # image update does not discard the upper level).
 
 # Pull policy:
 #   pull: never  (default) — never contact the registry; use the cached image,
@@ -482,10 +485,12 @@ mounts:
 #   persist: false — the writable overlay is a transient tmpfs, discarded on
 #                exit.
 # Reset:
-#   reset: false (default) — keep the persistent overlay between runs.
-#   reset: true  — discard the persistent overlay (upper/ and work/) before the
-#                pull policy runs, starting clean from the cached image next
-#                time (no re-pull needed).
+#   reset: true  (default) — wipe the persistent overlay (upper/ and work/)
+#                before each run, starting fresh from the cached image every
+#                time (like a container).
+#   reset: false — carry the persistent overlay over between runs for long
+#                activities; pair with pull: never, because a re-pull (a
+#                changed digest) always discards upper/.
 # Platform:
 #   platform: optional OCI platform, e.g. "linux/amd64" (default: host).
 #

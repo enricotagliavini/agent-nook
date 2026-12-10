@@ -26,6 +26,12 @@ import pytest
 
 ALPINE_REF = "docker://alpine:3.19"
 ALPINE_DIR = "alpine_3_19"
+# A second, unique reference so test_writable_overlay_wiped_between_runs gets
+# its OWN upper/ and work/ (isolated overlay). Writing to the pooled overlay
+# would race the reset() wipes the other, parallel e2e tests perform on it.
+# 3.20 is a real, pullable tag distinct from the pooled 3.19.
+ISOLATED_REF = "docker://alpine:3.20"
+ISOLATED_DIR = "alpine_3_20"
 _MARKER = "agent-nook-e2e-marker"
 
 
@@ -38,9 +44,9 @@ def _network_available(timeout: float = 4.0) -> bool:
         return False
 
 
-def _cache_root() -> Path:
-    """The cached alpine image dir for the isolated session cache."""
-    return Path(os.environ["XDG_CACHE_HOME"]) / "agent-nook" / "oci" / ALPINE_DIR
+def _cache_root_for(dir_name: str) -> Path:
+    """The cached image dir for a given per-image cache subdirectory name."""
+    return Path(os.environ["XDG_CACHE_HOME"]) / "agent-nook" / "oci" / dir_name
 
 
 def _run_ok(test_sandbox_run: callable, *extra: str, script: str) -> str:
@@ -76,14 +82,36 @@ def _pooled_alpine(test_runner) -> str:
     alpine-dependent tests are no-ops in those environments instead of
     failures. Returns the OCI reference (cached for the rest of the session).
     """
+    return _pull_and_materialize(test_runner, ALPINE_REF, "pooled")
+
+
+@pytest.fixture(scope="session")
+def _isolated_alpine(test_runner) -> str:
+    """Pull a second alpine ref into its OWN cache dir (isolated overlay).
+
+    Mirrors ``_pooled_alpine`` but uses a unique reference so the overlay is
+    not shared with the other, parallel e2e tests. ``test_writable_overlay_
+    wiped_between_runs`` writes to its overlay and reads it back, which must
+    not race the reset() wipes those tests perform on the pooled overlay.
+    """
+    return _pull_and_materialize(test_runner, ISOLATED_REF, "isolated")
+
+
+def _pull_and_materialize(test_runner, ref: str, label: str) -> str:
+    """Pull and materialize ``ref`` once into the isolated session cache.
+
+    Skips when bwrap/skopeo are unavailable or the network is down, so the
+    alpine-dependent tests are no-ops in those environments instead of
+    failures.
+    """
     if not (shutil.which("bwrap") and shutil.which("skopeo")):
         pytest.skip("bwrap and skopeo are required to pull and run an OCI image")
     if not _network_available():
         pytest.skip("network is unavailable; cannot pull the OCI image")
 
-    result = test_runner("run", "--oci-image", ALPINE_REF, "--pull", "newer", "/bin/sh", "-c", "exit 0")
+    result = test_runner("run", "--oci-image", ref, "--pull", "newer", "/bin/sh", "-c", "exit 0")
     assert result.returncode == 0, f"Initial alpine pull/materialization failed: {result.returncode}\n  stderr: {result.stderr!r}"
-    return ALPINE_REF
+    return ref
 
 
 @pytest.mark.integration
@@ -99,19 +127,41 @@ def test_alpine_is_root(test_sandbox_run, _pooled_alpine) -> None:
 
 
 @pytest.mark.integration
-def test_writable_overlay_persists(test_sandbox_run, _pooled_alpine) -> None:
-    """Writes under / land in the writable overlay (upper/), persist across runs, and never touch the image (lower/)."""
-    cache_root = _cache_root()
+def test_writable_overlay_wiped_between_runs(test_sandbox_run, _isolated_alpine) -> None:
+    """Writes under / land in the writable overlay (upper/) and never the cached
+    image (lower/). With reset=True (the default) the overlay is wiped before
+    each run, so a second run starts fresh and the marker does not carry over.
+
+    Uses an isolated image ref (its own upper/ and work/) so this test's
+    write/read-back never races the reset() wipes the other, parallel e2e tests
+    perform on the pooled alpine overlay.
+    """
+    cache_root = _cache_root_for(ISOLATED_DIR)
     upper_marker = cache_root / "upper" / _MARKER
     lower_marker = cache_root / "lower" / _MARKER
 
     # First run: write the marker inside the sandbox (writable overlay).
-    _run_ok(test_sandbox_run, "--oci-image", _pooled_alpine, "--pull", "never", script=f"echo hi > /{_MARKER}")
+    _run_ok(
+        test_sandbox_run,
+        "--oci-image",
+        _isolated_alpine,
+        "--pull",
+        "never",
+        script=f"echo hi > /{_MARKER}",
+    )
     assert upper_marker.exists(), f"Marker was not written to the writable overlay upper/: {cache_root}"
 
-    # Second run (no write): the marker must still be present (persistent overlay).
-    out = _run_ok(test_sandbox_run, "--oci-image", _pooled_alpine, "--pull", "never", script=f"/bin/cat /{_MARKER}")
-    assert "hi" in out, f"Marker did not persist across runs, got: {out!r}"
+    # Second run (reset=True default): the writable overlay is wiped first, so
+    # the marker does not carry over — the run starts fresh.
+    out = _run_ok(
+        test_sandbox_run,
+        "--oci-image",
+        _isolated_alpine,
+        "--pull",
+        "never",
+        script=f"test -e /{_MARKER} && echo present || echo absent",
+    )
+    assert "absent" in out, f"Marker should not persist with reset=True (fresh each run), got: {out!r}"
 
     # The cached image (lower/) is never modified: the marker is absent from it.
     assert not lower_marker.exists(), "Marker leaked into the cached image lower/ — the image was modified"
@@ -120,7 +170,7 @@ def test_writable_overlay_persists(test_sandbox_run, _pooled_alpine) -> None:
 @pytest.mark.integration
 def test_staging_swept_after_exit(test_sandbox_run, _pooled_alpine) -> None:
     """Transient OCI staging under the cache is swept once the sandbox exits."""
-    cache_root = _cache_root()
+    cache_root = _cache_root_for(ALPINE_DIR)
     _run_ok(test_sandbox_run, "--oci-image", _pooled_alpine, "--pull", "never", script="exit 0")
     leftovers = list(cache_root.glob(".staging*"))
     assert leftovers == [], f"OCI staging was not swept after exit: {leftovers}"

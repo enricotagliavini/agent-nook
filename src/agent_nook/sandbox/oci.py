@@ -638,17 +638,21 @@ def _reset_oci_state(image_dir: Path) -> None:
     """Discard an image's persistent overlay, keeping the cached image.
 
     Removes ``upper/`` and ``work/`` (the accumulated writable overlay) while
-    leaving ``lower/`` (the cached image) intact, so the next run starts clean
-    from the already-cached image without re-pulling or re-extracting. A no-op
-    when neither path exists.
+    leaving ``lower/`` (the cached image) intact, then recreates fresh, empty
+    ``upper/`` and ``work/`` so the next run remounts a clean overlay and starts
+    fresh — exactly like launching a container. The recreated dirs are empty
+    (no writes carry over), matching the documented "start clean from the
+    already-cached image without re-pulling or re-extracting". A no-op when
+    neither path exists.
     """
-    removed = False
+    changed = False
     for name in ("upper", "work"):
         target = image_dir / name
         if target.exists():
             _chmod_remove(target)
-            removed = True
-    if removed:
+            target.mkdir(parents=True, exist_ok=True)
+            changed = True
+    if changed:
         _log().debug("reset oci overlay for %s (kept cached image)", image_dir)
 
 
@@ -672,12 +676,12 @@ def materialize(
         cache_dir: Optional cache root (defaults to ``$XDG_CACHE_HOME/agent-nook``).
         pull: Optional override for ``mount.pull``.
         reset: Optional override for ``mount.reset``. When None, the mount's
-            ``reset`` value is used. When True, discard the image's persistent
-            overlay (``upper/`` and ``work/``) before applying the pull policy,
-            keeping the cached image (``lower/``); the next run then starts
-            clean from the already-cached image without re-pulling or
-            re-extracting. A no-op when the image is not cached (``lower/``
-            absent).
+            ``reset`` value is used (which defaults to ``True`` — wipe the
+            overlay). When True, discard the image's persistent overlay
+            (``upper/`` and ``work/``) before applying the pull policy, keeping
+            the cached image (``lower/``); the next run then starts clean from
+            the already-cached image without re-pulling or re-extracting. A
+            no-op when the image is not cached (``lower/`` absent).
 
     Returns:
         A ``(lower, upper, work)`` tuple of absolute host paths for the bwrap
@@ -777,7 +781,10 @@ def _materialize_core(
         platform: Optional ``os/arch`` selector.
         reset: When True, discard the persistent overlay (``upper/`` and
             ``work/``) before applying the policy, keeping the cached image
-            (``lower/``). A no-op when ``lower/`` is absent.
+            (``lower/``). A no-op when ``lower/`` is absent. Both public callers
+            resolve ``reset`` to a concrete value first (``materialize`` uses the
+            mount's ``reset``, which defaults to ``True``; ``pull_image`` defaults
+            to ``True``), so this parameter is only a conservative fallback.
 
     Returns:
         ``True`` if a pull + extract + publish happened, ``False`` if the cached
@@ -923,7 +930,10 @@ def pull_image(
             ``always`` (always pull).
         platform: Optional ``os/arch`` selector.
         cache_dir: Optional cache root (defaults to ``$XDG_CACHE_HOME/agent-nook``).
-        reset: When True, discard the persistent overlay before pulling.
+        reset: When True, discard the persistent overlay (``upper/`` and
+            ``work/``) before pulling. Defaults to wiping the overlay (fresh
+            start, like a container); set False to carry the overlay over when
+            pulling an up-to-date image.
 
     Returns:
         A :class:`PullResult` with ``action`` == ``"pulled"`` or ``"up-to-date"``.
@@ -936,7 +946,7 @@ def pull_image(
         raise OCIError(f"invalid pull policy: {policy!r} (expected one of never, newer, always)")
     target_name = _sanitize_name(name) if name else _sanitize_ref(reference)
     image_dir = cache / "oci" / target_name
-    pulled = _materialize_core(reference, image_dir, policy=policy, platform=platform, reset=bool(reset))
+    pulled = _materialize_core(reference, image_dir, policy=policy, platform=platform, reset=True if reset is None else reset)
     meta = _read_meta(image_dir)
     digest = meta.get("manifest_digest") if meta else None
     return PullResult(

@@ -188,10 +188,12 @@ mounts:
   #   persist:    optional. true (default) → persistent overlay (writes survive
   #               across runs, discarded only when the image digest changes);
   #               false → transient tmpfs overlay (writes discarded on exit).
-  #   reset:      optional. false (default) → keep the persistent overlay
-  #               between runs; true → discard the persistent overlay (upper/
-  #               and work/) before the pull policy runs, starting clean from
-  #               the cached image next time (no re-pull needed).
+  #   reset:      optional. true (default) → wipe the persistent overlay
+  #               (upper/ and work/) before each run, starting fresh from the
+  #               cached image every time — like starting a container; false →
+  #               carry the overlay over between runs for long activities. When
+  #               carrying over, also set pull: never, because a re-pull (a
+  #               changed digest) always discards upper/.
   #   platform:   optional. OCI platform, e.g. "linux/amd64" (default: host).
   #
   # An OCI image is the whole sandbox root, so there is only one: an `oci`
@@ -202,8 +204,11 @@ mounts:
   #   type: oci
   #   pull: newer
   #   persist: true
-  #   reset: false
   #   platform: linux/amd64
+  #
+  # (reset defaults to true — wipe the overlay every run. Set reset: false to
+  # carry it over for long activities, and pull: never so an image update does
+  # not discard upper/.)
   #
   # `target` is optional and defaults to "/" (the image is the whole root).
   #

@@ -78,8 +78,8 @@ def test_builder_oci_materialize_called_with_mount_and_paths(monkeypatch):
     # materialize was invoked with the exact mount object (policy + fields).
     assert seen["mount"] is mount
     assert seen["mount"].image == "ubuntu:24.04"
-    # reset defaults to the mount's own value (False here).
-    assert seen["reset"] is False
+    # reset defaults to the mount's own value (True here — wipe by default).
+    assert seen["reset"] is True
     # The materialized lower/upper/work flow into the bwrap command.
     assert _contains(cmd, ["--overlay-src", "/img-lower", "--overlay", "/img-upper", "/img-work", "/"])
     assert "/init" in cmd

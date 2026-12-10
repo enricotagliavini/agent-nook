@@ -184,11 +184,16 @@ class Mount:
               /`) is emitted; when False, a transient tmpfs overlay
               (`--tmp-overlay /`) is used and writes are discarded on exit.
               Only meaningful for `oci` mounts. Default: True.
-        reset: Whether the `oci` mount discards its persistent overlay
-              (``upper/`` and ``work/`` under the cache) before the next run
-              while keeping the cached image (``lower/``). When True, the next
-              run starts clean from the already-cached image without re-pulling
-              or re-extracting. Only meaningful for `oci` mounts. Default: False.
+        reset: Whether the `oci` mount wipes its persistent overlay
+              (``upper/`` and ``work/`` under the cache) before each run
+              while keeping the cached image (``lower/``). When True (the
+              default), every run starts fresh from the cached image, like
+              starting a container — no writes carry over to the next run.
+              When False, the persistent overlay is kept between runs so long
+              activities can carry over; pair it with ``pull: never`` so an
+              image update does not wipe the overlay (a re-pull always
+              discards ``upper/``). Only meaningful for `oci` mounts.
+              Default: True.
     """
 
     source: str | None = field(default=None, repr=False)
@@ -204,7 +209,7 @@ class Mount:
     platform: str | None = field(default=None, repr=False)
     pull: str | None = field(default=None, repr=False)
     persist: bool = True
-    reset: bool = False
+    reset: bool = True
     # Computed at bwrap-build time (not settable in config): the minimal PATH
     # matching this mount's materialized image layout, used by the builder when
     # this oci mount is the sandbox root. None for non-oci mounts or before build.

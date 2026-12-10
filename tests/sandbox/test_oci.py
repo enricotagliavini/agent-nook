@@ -495,7 +495,8 @@ def test_materialize_newer_offline_no_cache_errors(tmp_path, monkeypatch):
 
 
 def test_materialize_reset_discards_overlay_keeps_image(tmp_path, monkeypatch):
-    """reset=True removes upper/ and work/ but keeps the cached lower/ (no network)."""
+    """reset=True wipes upper/ and work/ (recreating them empty) but keeps the
+    cached lower/ so the next run remounts a fresh overlay (no network)."""
     image_dir = tmp_path / "oci" / "ubuntu_24_04"
     (image_dir / "lower").mkdir(parents=True)
     (image_dir / "lower" / "keep.txt").write_bytes(b"image")
@@ -509,12 +510,38 @@ def test_materialize_reset_discards_overlay_keeps_image(tmp_path, monkeypatch):
 
     assert Path(lower).name == "lower"
     assert (image_dir / "lower" / "keep.txt").read_bytes() == b"image"  # cached image kept
-    assert not (image_dir / "upper").exists()  # overlay discarded
-    assert not (image_dir / "work").exists()  # work dir discarded
+    # Overlay wiped but recreated empty (not absent) so the next run can remount it.
+    assert (image_dir / "upper").exists()
+    assert list((image_dir / "upper").iterdir()) == []  # stale writes gone
+    assert (image_dir / "work").exists()
+    assert list((image_dir / "work").iterdir()) == []
+
+
+def test_materialize_wipes_overlay_by_default(tmp_path, monkeypatch):
+    """A Mount with no explicit reset wipes the overlay by default (fresh start)."""
+    image_dir = tmp_path / "oci" / "ubuntu_24_04"
+    (image_dir / "lower").mkdir(parents=True)
+    (image_dir / "lower" / "keep.txt").write_bytes(b"image")
+    (image_dir / "upper").mkdir()
+    (image_dir / "upper" / "stale.txt").write_bytes(b"stale")
+    (image_dir / "work").mkdir()
+    oci._write_meta(image_dir, "ubuntu:24.04", "sha256:cached", None)
+    monkeypatch.setattr(oci.subprocess, "run", _blocking_run)
+
+    # No reset arg → the mount's default (True) applies.
+    lower, _upper, _work = oci.materialize(Mount(image="ubuntu:24.04", type="oci"), cache_dir=str(tmp_path))
+
+    assert Path(lower).name == "lower"
+    assert (image_dir / "lower" / "keep.txt").read_bytes() == b"image"  # cached image kept
+    # Overlay wiped by default but recreated empty, so the next run starts fresh.
+    assert (image_dir / "upper").exists()
+    assert list((image_dir / "upper").iterdir()) == []  # stale writes gone
+    assert (image_dir / "work").exists()
+    assert list((image_dir / "work").iterdir()) == []
 
 
 def test_materialize_reset_false_keeps_overlay(tmp_path, monkeypatch):
-    """reset=False (default) leaves the existing overlay untouched."""
+    """reset=False (opt-in to carry over) leaves the existing overlay untouched."""
     image_dir = tmp_path / "oci" / "ubuntu_24_04"
     (image_dir / "lower").mkdir(parents=True)
     (image_dir / "upper").mkdir()
