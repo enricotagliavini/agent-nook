@@ -172,6 +172,35 @@ def _oci_root_path(mounts) -> str | None:
     return None
 
 
+# Host path bind-mounted read-only into an OCI-image root so the sandbox keeps
+# the host's resolver configuration. Container images frequently ship without
+# /etc/resolv.conf, which breaks DNS resolution and therefore all network use
+# inside the sandbox.
+_RESOLV_CONF = "/etc/resolv.conf"
+
+
+def _resolv_conf_bind_source(mounts) -> str | None:
+    """Host source to bind as ``/etc/resolv.conf`` for an OCI-image root, or None.
+
+    Returns None unless an ``oci`` mount targets "/" (the image is the whole
+    root) and no other mount already targets /etc/resolv.conf (an explicit
+    config mount must not be overridden).
+
+    When the host /etc/resolv.conf is a symlink (common on systemd hosts, where
+    it points at e.g. /run/systemd/resolve/stub-resolv.conf), its real target
+    is returned so the sandbox binds the resolved file rather than a link whose
+    target is absent inside it. A regular file is bound as-is.
+    """
+    has_oci_root = any(getattr(m, "type", None) == "oci" and (m.target or "/") == "/" for m in mounts)
+    if not has_oci_root:
+        return None
+    if any(m.target == _RESOLV_CONF for m in mounts):
+        return None
+    if os.path.islink(_RESOLV_CONF):
+        return os.path.realpath(_RESOLV_CONF)
+    return _RESOLV_CONF
+
+
 @dataclass
 class BwrapBuilder:
     """Builds complete bwrap command lines from SandboxConfig.
@@ -273,6 +302,20 @@ class BwrapBuilder:
 
         for mount_args in mount_args_list:
             args.extend(mount_args)
+
+        # Container images frequently omit /etc/resolv.conf, which breaks DNS
+        # resolution and therefore all network use inside the sandbox. When an
+        # OCI image is the sandbox root ("/"), bind-mount the host's
+        # /etc/resolv.conf read-only so the sandbox inherits the host resolver.
+        # Applied after the root mount (its parent) and after every other mount
+        # so it takes precedence over any broader /etc mount; skipped when
+        # another mount already targets /etc/resolv.conf (an explicit config
+        # mount must not be overridden). A symlinked host file is resolved to
+        # its real target so the sandbox binds a real file, not a link whose
+        # target is absent inside it.
+        resolv_source = _resolv_conf_bind_source(self._config.mounts)
+        if resolv_source is not None:
+            args.extend(["--ro-bind", resolv_source, _RESOLV_CONF])
 
         # Capabilities
         args.extend(self._config.capabilities.build())

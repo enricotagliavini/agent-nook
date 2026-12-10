@@ -127,6 +127,26 @@ def test_alpine_is_root(test_sandbox_run, _pooled_alpine) -> None:
 
 
 @pytest.mark.integration
+def test_resolv_conf_bound_from_host(test_sandbox_run, _pooled_alpine) -> None:
+    """An OCI root gets the host's /etc/resolv.conf bind-mounted so DNS works.
+
+    Container images such as alpine ship without /etc/resolv.conf, which breaks
+    DNS inside the sandbox. agent-nook injects the host's file read-only; we
+    assert the file exists and is non-empty inside the sandbox (a bare alpine
+    root has none).
+    """
+    out = _run_ok(
+        test_sandbox_run,
+        "--oci-image",
+        _pooled_alpine,
+        "--pull",
+        "never",
+        script="/bin/cat /etc/resolv.conf",
+    )
+    assert out.strip() != "", "sandbox /etc/resolv.conf is missing or empty — DNS config not injected"
+
+
+@pytest.mark.integration
 def test_writable_overlay_wiped_between_runs(test_sandbox_run, _isolated_alpine) -> None:
     """Writes under / land in the writable overlay (upper/) and never the cached
     image (lower/). With reset=True (the default) the overlay is wiped before

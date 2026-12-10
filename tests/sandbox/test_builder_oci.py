@@ -99,3 +99,75 @@ def test_builder_oci_materialize_forwards_reset(monkeypatch):
     builder.BwrapBuilder(_config(mount)).build(["/init"])
 
     assert seen["reset"] is True
+
+
+def test_resolv_conf_bound_when_oci_root(monkeypatch):
+    """An oci mount at "/" binds the host /etc/resolv.conf so DNS works in-sandbox.
+
+    Container images commonly omit /etc/resolv.conf; without the host's file the
+    sandbox has no resolver and all network use fails. The host file is a
+    regular file here, so it is bound as-is.
+    """
+    monkeypatch.setattr(oci, "materialize", lambda m, **kw: ("/lower", "/upper", "/work"))
+    monkeypatch.setattr(os.path, "islink", lambda path: False)
+    mount = Mount(image="ubuntu:24.04", type="oci", persist=True)
+
+    cmd = builder.BwrapBuilder(_config(mount)).build(["/init"])
+
+    assert _contains(cmd, ["--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf"])
+
+
+def test_resolv_conf_bound_for_transient_oci_root(monkeypatch):
+    """The resolv.conf bind is emitted for the transient (persist=False) root too."""
+    monkeypatch.setattr(oci, "materialize", lambda m, **kw: ("/lower", "/upper", "/work"))
+    monkeypatch.setattr(os.path, "islink", lambda path: False)
+    mount = Mount(image="ubuntu:24.04", type="oci", persist=False)
+
+    cmd = builder.BwrapBuilder(_config(mount)).build(["/init"])
+
+    assert _contains(cmd, ["--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf"])
+
+
+def test_resolv_conf_symlink_resolves_to_target(monkeypatch):
+    """A symlinked host /etc/resolv.conf is bind-mounted by its real target.
+
+    On systemd hosts /etc/resolv.conf points at
+    /run/systemd/resolve/stub-resolv.conf; binding the link itself would leave a
+    dangling symlink inside the image (that target is absent there), so the
+    resolved file is bound instead.
+    """
+    monkeypatch.setattr(oci, "materialize", lambda m, **kw: ("/lower", "/upper", "/work"))
+    monkeypatch.setattr(os.path, "islink", lambda path: path == "/etc/resolv.conf")
+    monkeypatch.setattr(os.path, "realpath", lambda path: "/run/systemd/resolve/stub-resolv.conf")
+    mount = Mount(image="ubuntu:24.04", type="oci", persist=True)
+
+    cmd = builder.BwrapBuilder(_config(mount)).build(["/init"])
+
+    assert _contains(cmd, ["--ro-bind", "/run/systemd/resolve/stub-resolv.conf", "/etc/resolv.conf"])
+
+
+def test_resolv_conf_not_bound_without_oci_root():
+    """A plain host-filesystem root does not gain a resolv.conf bind."""
+    config = SandboxConfig(name="host-root", mounts=[Mount(source="/", target="/", type="bind")])
+
+    cmd = builder.BwrapBuilder(config).build(["/init"])
+
+    assert "/etc/resolv.conf" not in cmd
+
+
+def test_resolv_conf_not_overridden_by_explicit_mount(monkeypatch):
+    """An explicit resolv.conf mount is honored, not duplicated by the default."""
+    monkeypatch.setattr(oci, "materialize", lambda m, **kw: ("/lower", "/upper", "/work"))
+    mount = Mount(image="ubuntu:24.04", type="oci", persist=True)
+    config = SandboxConfig(
+        name="resolv",
+        mounts=[
+            mount,
+            Mount(source="/etc/resolv.conf", target="/etc/resolv.conf", type="ro-bind"),
+        ],
+    )
+
+    cmd = builder.BwrapBuilder(config).build(["/init"])
+
+    # Exactly one resolv.conf bind (the explicit one), never the auto-injected one.
+    assert cmd.count("/etc/resolv.conf") == 2
