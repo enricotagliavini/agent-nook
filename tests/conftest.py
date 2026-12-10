@@ -15,6 +15,24 @@ import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 
+# Make the in-tree ``agent_nook`` package importable for a bare
+# ``python -m pytest`` run (and from IDEs), without relying on
+# ``run_tests.sh`` to export ``PYTHONPATH``. Two consumers exist:
+#   * in-process imports (fixtures + unit tests) need ``src`` on ``sys.path``;
+#   * tests that spawn ``python -m agent_nook`` inherit ``os.environ`` (never
+#     ``sys.path``), so ``PYTHONPATH`` must be set in the environment too.
+# Setting both keeps a bare run identical to ``run_tests.sh``, which exports
+# ``PYTHONPATH`` for exactly this reason. The integration tests still run the
+# pipx-installed binary in a subprocess; this only covers the in-process
+# imports and the ``python -m agent_nook`` subprocesses the other tests spawn.
+_SRC = str(REPO / "src")
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
+_existing = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+if _SRC not in _existing:
+    os.environ["PYTHONPATH"] = _SRC + os.pathsep + os.pathsep.join(_existing)
+
+
 # Where the wheel + pipx install are shared across all pytest-xdist workers.
 # ``run_tests.sh`` creates a fresh mktemp tree and exports AGENT_NOOK_SHARED_BUILD
 # (removed on exit); honor it untouched, since the shell trap owns its cleanup.
