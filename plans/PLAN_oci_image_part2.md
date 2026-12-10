@@ -332,6 +332,36 @@ isolated `XDG_CACHE_HOME`; marked `integration`):
     `alpine_3_19`; then `image rm alpine_3_19` → `image list` is empty again.
   - `image rm` by stored reference (from `list`) removes the same image.
 
+## README update (advertise the image capability)
+
+Phase 2 implements the feature; the README must be updated to reflect it,
+because several current statements about images are now **outdated** and
+undersell a major capability. The headline message to convey: **agent-nook can
+run a sandbox against the host system image (no download required) *or* against
+a standard OCI image** (`docker://`, `oci:`, `file:`) — both are first-class
+root options, and OCI images are a major feature, not an afterthought.
+
+Outdated / to-be-updated statements in `README.md`:
+
+- **Intro, "Unlike full container systems" list** (`# No dedicated image
+  required — sandbox starts from the host filesystem`): frames the host FS as
+  the *only* root and implies agent-nook has no image support. Reframe to list
+  both as options — host filesystem (zero setup, no download) and OCI image
+  (self-contained, reproducible root).
+- **Design Decisions table** (`| Images | Optional | Keep it simple; the
+  sandbox can use host filesystem, or, if desired, also a custom image |`):
+  vague and undersells the feature. Replace with a statement that agent-nook
+  roots the sandbox on the host image or any standard OCI image.
+- **CLI options table** (`--oci-image` / `--pull` rows) and the **OCI config
+  example section**: accurate on the mechanics, but do not mention the new
+  `image pull/list/rm` management subcommand or the host-vs-OCI dual framing.
+  Add a short `image` subcommand note and the dual-capability framing.
+
+The OCI mechanics section (how the image is materialized, the cache layout,
+`pull`/`persist`/`reset`, skopeo as a required system binary) is already
+correct and stays; the update is additive (the `image` subcommand + the
+host-vs-OCI framing), not a rewrite.
+
 ## Phases (checkpoint = `./run_tests.sh` + `ruff check src/ --fix` + `ruff format src/`)
 
 ### Phase 1 — oci.py API + DRY refactor [CHECKPOINT]
@@ -354,6 +384,10 @@ isolated `XDG_CACHE_HOME`; marked `integration`):
 ### Phase 3 — Docs + e2e + verify [FINAL]
 - README: an "Image management" section (`pull`/`list`/`rm` with examples) and a
   note that these operate on the shared cache `run --oci-image` uses.
+- README: update the now-outdated image statements (see "README update" above):
+  advertise the dual root — host system image (no download) *or* a standard OCI
+  image — in the intro and the Design Decisions table, and add the `image`
+  subcommand note to the CLI-options / OCI sections.
 - Integration tests (`tests/integration/test_image_cli.py`).
 - CI: **no changes** (skopeo already installed; zstandard already a core dep).
 - Full suite + `ruff check src/ --fix` + `ruff format src/`.
@@ -366,7 +400,8 @@ isolated `XDG_CACHE_HOME`; marked `integration`):
   + `materialize` name-first wiring + `_materialize_core` + `_sanitize_name`),
   `src/agent_nook/__main__.py` (`_build_parser` extraction + `image` subcommand
   + handlers), `tests/sandbox/test_oci.py` (new coverage), `README.md`
-  (image-management section).
+  (image-management section + update the outdated host-FS-only image statements
+  to advertise the host-image-or-OCI-image dual root; see "README update").
 - **Unchanged:** `config/config.py`, `config/loader.py`, `config/sandbox.yaml`
   (no schema change), `pyproject.toml`, `.github/workflows/tests.yml` (no new
   deps).
