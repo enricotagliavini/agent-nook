@@ -19,13 +19,75 @@ export PYTHONPATH=$PYTHONPATH:$(pwd)/src
 export AGENT_NOOK_SHARED_BUILD="$(mktemp -d "${TMPDIR:-/tmp}/agent-nook-tests.XXXXXX")"
 trap 'rm -rf "$AGENT_NOOK_SHARED_BUILD"' EXIT
 
-# Phase 1: the ~260 unit tests are isolated (tmp_path/monkeypatch, pid-based
+# Usage:
+#   ./run_tests.sh                       # both phases, exactly as before (this
+#                                        # is the canonical test and CI runs it)
+#   ./run_tests.sh -- <pytest-args>      # narrow both phases: <pytest-args> are
+#                                        # appended after each phase's
+#                                        # "<root> -q -m <marker> -n auto"
+#   ./run_tests.sh --target <pytest-args># run <pytest-args> exactly, once
+#                                        # (e.g. a single test:
+#                                        #  ./run_tests.sh --target tests/foo.py::t -v)
+#
+# The phase roots and markers are owned by this script; narrow within a phase
+# with -k/-m/-p/-v. A -n/--numprocesses in <pytest-args> replaces the default
+# -n auto instead of duplicating it.
+
+narrow=1
+passthrough=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --)
+      shift
+      passthrough+=("$@")
+      narrow=1
+      break
+      ;;
+    --target)
+      shift
+      passthrough+=("$@")
+      narrow=0
+      break
+      ;;
+    *)
+      echo "run_tests.sh: unknown option '$1' (use -- <pytest-args> or --target <pytest-args>)" >&2
+      exit 2
+      ;;
+  esac
+done
+
+# Only inject the default -n auto if the passthrough does not already set one,
+# so a user's -n/--numprocesses is never shadowed by a duplicate flag.
+inject_numprocs=1
+for arg in "${passthrough[@]}"; do
+  case "$arg" in
+    -n*|--numprocesses) inject_numprocs=0 ;;
+  esac
+done
+
+run_phase() {
+  # $1 = collection root, $2 = marker expression; appends "${passthrough[@]}"
+  # after the phase's own "<root> -q -m <marker>[-n auto]".
+  local root="$1" marker="$2"
+  local cmd=(python3 -m pytest "$root" -q -m "$marker")
+  [[ $inject_numprocs -eq 1 ]] && cmd+=(-n auto)
+  cmd+=("${passthrough[@]}")
+  "${cmd[@]}"
+}
+
+# Phase 1: the ~460 unit tests are isolated (tmp_path/monkeypatch, pid-based
 # socket names, ephemeral ports, per-process logger) and safe under
 # pytest-xdist. Parallelize them; xdist scales them ~3x.
-python3 -m pytest tests/ -q -m "not integration" -n auto
+if [[ $narrow -eq 1 ]]; then
+  run_phase "tests/" "not integration"
 
-# Phase 2: integration tests are bwrap-heavy but parallel-safe: each test's
-# writable dirs (tmp_path) and its XDG_RUNTIME_DIR are independent, and the
-# wheel + pipx env are built and installed exactly once (lock-guarded) in
-# $AGENT_NOOK_SHARED_BUILD, then shared read-only. Parallelize them too.
-python3 -m pytest tests/integration -q -m integration -n auto
+  # Phase 2: integration tests are bwrap-heavy but parallel-safe: each test's
+  # writable dirs (tmp_path) and its XDG_RUNTIME_DIR are independent, and the
+  # wheel + pipx env are built and installed exactly once (lock-guarded) in
+  # $AGENT_NOOK_SHARED_BUILD, then shared read-only. Parallelize them too.
+  run_phase "tests/integration" "integration"
+else
+  # --target: run the given args exactly (no phase roots/markers injected).
+  python3 -m pytest "${passthrough[@]}"
+fi

@@ -215,7 +215,7 @@ python -m pytest tests/integration/test_auto_init.py -v
 throwaway **shared build/install tree** (`AGENT_NOOK_SHARED_BUILD`, a `mktemp -d`
 dir removed on exit), then splits the suite into two phases:
 
-1. **Unit group** (`-m "not integration" -n auto`) — runs the ~260 isolated
+1. **Unit group** (`-m "not integration" -n auto`) — runs the ~460 isolated
    unit tests in parallel with pytest-xdist. These tests use `tmp_path` /
    `monkeypatch`, pid-based socket names, ephemeral ports and a per-process
    logger, so they are safe under xdist.
@@ -225,6 +225,19 @@ dir removed on exit), then splits the suite into two phases:
    env are built and installed **exactly once** (lock-guarded, see [Shared Build
    & Install Directory](#shared-build--install-directory)) in
    `$AGENT_NOOK_SHARED_BUILD`, then shared read-only by every worker.
+
+You can customize a run without leaving the script:
+
+- **No arguments** runs both phases exactly as above — this is the canonical
+  invocation and the one CI runs.
+- **`./run_tests.sh -- <pytest-args>`** narrows both phases: `<pytest-args>`
+  are appended after each phase's own `<root> -q -m <marker> -n auto`. Use
+  `-k`/`-m`/`-p`/`-v` to narrow or configure; a `-n` in the args replaces the
+  default `-n auto` (it is never duplicated). The phase roots and markers are
+  owned by the script, so narrow within a phase rather than to select a file.
+- **`./run_tests.sh --target <pytest-args>`** runs `<pytest-args>` exactly,
+  once, with no phase root or marker injected — use it for explicit path or
+  single-target selection, e.g. `./run_tests.sh --target tests/test_logger.py`.
 
 Every test and xdist worker gets a writable XDG state via the autouse
 `xdg_config_dir` session fixture, which also gives each worker its own
