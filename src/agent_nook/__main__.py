@@ -564,15 +564,20 @@ def _cmd_image_list(args, oci, logger) -> int:
         logger.info("No images cached.")
         return 0
     logger.info("Cached images (%d):", len(records))
-    for record in records:
-        logger.info(
-            "  %s  ref=%s  digest=%s  platform=%s  updated=%s",
-            record.name,
-            record.reference or "-",
-            record.digest or "-",
-            record.platform or "-",
-            record.updated_at or "-",
-        )
+
+    headers = ("NAME", "REFERENCE", "UPDATED")
+    rows = [(record.name, record.reference or "-", record.updated_at or "-") for record in records]
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(cell))
+
+    def format_row(cells) -> str:
+        return "  ".join(cell.ljust(widths[i]) for i, cell in enumerate(cells)).rstrip()
+
+    logger.info(format_row(headers))
+    for row in rows:
+        logger.info(format_row(row))
     return 0
 
 

@@ -555,7 +555,7 @@ agent-nook run --oci-image myagent python3 agent.py   # reuses the pulled image
 #   always — always re-pull (ignore the cached digest).
 agent-nook image pull --policy always docker://alpine:3.19
 
-# List every cached image (name, stored reference, digest, platform, updated).
+# List every cached image (name, stored reference, last updated) as an aligned table.
 agent-nook image list
 
 # Remove an image by name (folder) or by stored reference.
