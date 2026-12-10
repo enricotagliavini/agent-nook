@@ -22,22 +22,40 @@ trap 'rm -rf "$AGENT_NOOK_SHARED_BUILD"' EXIT
 # Usage:
 #   ./run_tests.sh                       # both phases, exactly as before (this
 #                                        # is the canonical test and CI runs it)
-#   ./run_tests.sh -- <pytest-args>      # narrow both phases: <pytest-args> are
-#                                        # appended after each phase's
-#                                        # "<root> -q -m <marker> -n auto"
+#   ./run_tests.sh --unit-only           # run only the unit phase (tests/)
+#   ./run_tests.sh --integration-only    # run only the integration phase
+#                                        # (tests/integration)
+#   ./run_tests.sh -- <pytest-args>      # narrow the active phase(s):
+#                                        # <pytest-args> are appended after each
+#                                        # phase's own "<root> -q -m <marker>
+#                                        # -n auto"
 #   ./run_tests.sh --target <pytest-args># run <pytest-args> exactly, once
 #                                        # (e.g. a single test:
 #                                        #  ./run_tests.sh --target tests/foo.py::t -v)
 #
 # The phase roots and markers are owned by this script; narrow within a phase
 # with -k/-m/-p/-v. A -n/--numprocesses in <pytest-args> replaces the default
-# -n auto instead of duplicating it.
+# -n auto instead of duplicating it. --target bypasses the phase structure and
+# cannot be combined with a phase selector.
 
+run_unit=1
+run_integration=1
 narrow=1
 passthrough=()
+has_selector=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --unit-only)
+      run_integration=0
+      has_selector=1
+      shift
+      ;;
+    --integration-only)
+      run_unit=0
+      has_selector=1
+      shift
+      ;;
     --)
       shift
       passthrough+=("$@")
@@ -51,11 +69,24 @@ while [[ $# -gt 0 ]]; do
       break
       ;;
     *)
-      echo "run_tests.sh: unknown option '$1' (use -- <pytest-args> or --target <pytest-args>)" >&2
+      echo "run_tests.sh: unknown option '$1' (use --unit-only, --integration-only, -- <pytest-args> or --target <pytest-args>)" >&2
       exit 2
       ;;
   esac
 done
+
+# --target runs a single explicit target and bypasses the phase structure, so
+# it cannot meaningfully combine with a phase selector.
+if [[ $narrow -eq 0 && $has_selector -eq 1 ]]; then
+  echo "run_tests.sh: --target cannot be combined with --unit-only / --integration-only" >&2
+  exit 2
+fi
+
+# A run where both phases are excluded would do nothing; fail loudly instead.
+if [[ $run_unit -eq 0 && $run_integration -eq 0 ]]; then
+  echo "run_tests.sh: --unit-only and --integration-only are mutually exclusive; no phase would run" >&2
+  exit 2
+fi
 
 # Only inject the default -n auto if the passthrough does not already set one,
 # so a user's -n/--numprocesses is never shadowed by a duplicate flag.
@@ -80,13 +111,17 @@ run_phase() {
 # socket names, ephemeral ports, per-process logger) and safe under
 # pytest-xdist. Parallelize them; xdist scales them ~3x.
 if [[ $narrow -eq 1 ]]; then
-  run_phase "tests/" "not integration"
+  if [[ $run_unit -eq 1 ]]; then
+    run_phase "tests/" "not integration"
+  fi
 
   # Phase 2: integration tests are bwrap-heavy but parallel-safe: each test's
   # writable dirs (tmp_path) and its XDG_RUNTIME_DIR are independent, and the
   # wheel + pipx env are built and installed exactly once (lock-guarded) in
   # $AGENT_NOOK_SHARED_BUILD, then shared read-only. Parallelize them too.
-  run_phase "tests/integration" "integration"
+  if [[ $run_integration -eq 1 ]]; then
+    run_phase "tests/integration" "integration"
+  fi
 else
   # --target: run the given args exactly (no phase roots/markers injected).
   python3 -m pytest "${passthrough[@]}"

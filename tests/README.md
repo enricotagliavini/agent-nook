@@ -230,14 +230,22 @@ You can customize a run without leaving the script:
 
 - **No arguments** runs both phases exactly as above — this is the canonical
   invocation and the one CI runs.
-- **`./run_tests.sh -- <pytest-args>`** narrows both phases: `<pytest-args>`
-  are appended after each phase's own `<root> -q -m <marker> -n auto`. Use
-  `-k`/`-m`/`-p`/`-v` to narrow or configure; a `-n` in the args replaces the
-  default `-n auto` (it is never duplicated). The phase roots and markers are
-  owned by the script, so narrow within a phase rather than to select a file.
+- **`./run_tests.sh --unit-only`** runs only the unit phase (`tests/`), skipping
+  the integration group's wheel build and xdist spin-up — the fast path for
+  edits that touch pure-Python logic.
+- **`./run_tests.sh --integration-only`** runs only the integration group
+  (`tests/integration`), skipping the ~460 unit tests — for focused verification
+  of the OCI/sandbox/e2e path.
+- **`./run_tests.sh -- <pytest-args>`** narrows the active phase(s):
+  `<pytest-args>` are appended after each phase's own `<root> -q -m <marker>
+  -n auto`. Use `-k`/`-m`/`-p`/`-v` to narrow or configure; a `-n` in the args
+  replaces the default `-n auto` (it is never duplicated). The phase roots and
+  markers are owned by the script, so narrow within a phase rather than to
+  select a file.
 - **`./run_tests.sh --target <pytest-args>`** runs `<pytest-args>` exactly,
   once, with no phase root or marker injected — use it for explicit path or
   single-target selection, e.g. `./run_tests.sh --target tests/test_logger.py`.
+  It bypasses the phase structure and cannot be combined with a phase selector.
 
 Every test and xdist worker gets a writable XDG state via the autouse
 `xdg_config_dir` session fixture, which also gives each worker its own
