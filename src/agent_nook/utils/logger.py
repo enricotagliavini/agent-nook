@@ -142,15 +142,33 @@ class SandboxFormatter(logging.Formatter):
     ``name[sandbox]`` (e.g. ``agent_nook[mybox]``). Child loggers keep
     their dotted names, e.g. ``agent_nook.sandbox.bwrap_sandbox[mybox]``.
 
+    Two output styles are supported, selected by ``full``:
+
+    - ``full=True`` (the log file): always emit the full prefix
+      ``<date> - <name> - <LEVEL> - <message>`` so on-disk logs keep a
+      timestamp on every line.
+    - ``full=False`` (the console): DEBUG/INFO render as a plain message
+      (e.g. ``No images cached.``); WARNING/ERROR/CRITICAL keep the full
+      prefix, so problems still stand out with date, logger name, and level.
+
     The log file itself is never changed by the sandbox name.
     """
 
-    def __init__(self, sandbox_name: str = "") -> None:
+    # Levels at or above this render with the full prefix; lower levels
+    # render as a plain message when ``full`` is False (the console).
+    _FULL_FROM = logging.WARNING
+
+    def __init__(self, sandbox_name: str = "", *, full: bool = True) -> None:
         super().__init__(
             fmt="%(asctime)s - %(agent_nook_name)s - %(levelname)s - %(message)s",
             datefmt="%Y-%m-%d %H:%M:%S",
         )
         self.sandbox_name = sandbox_name
+        # full=True keeps the historical, always-verbose format (used by the
+        # log file). full=False gives the clean console style. Defaults to
+        # True so ``SandboxFormatter()`` (as the existing tests construct it)
+        # still produces the full format.
+        self.full = full
 
     def format(self, record: logging.LogRecord) -> str:
         # Compute a new attribute instead of mutating record.name: the same
@@ -160,7 +178,11 @@ class SandboxFormatter(logging.Formatter):
         if self.sandbox_name:
             name = f"{name}[{self.sandbox_name}]"
         record.agent_nook_name = name
-        return super().format(record)
+        # The log file (full=True) always uses the full prefix. The console
+        # (full=False) is clean for DEBUG/INFO and full for WARNING+.
+        if self.full or record.levelno >= self._FULL_FROM:
+            return super().format(record)
+        return record.getMessage()
 
 
 def _setup_logger(
@@ -220,8 +242,13 @@ def _setup_logger(
                 handler.setLevel(log_level)
         return logger
 
-    # Create formatter (shared by the file and console handlers below)
-    formatter = SandboxFormatter()
+    # Two formatters, one per destination. The console (full=False) renders a
+    # plain message for DEBUG/INFO and the full prefix for WARNING+; the log
+    # file (full=True) keeps the always-verbose format so on-disk logs retain
+    # a timestamp on every line. Both are SandboxFormatter, so
+    # set_sandbox_name() tags them identically.
+    console_formatter = SandboxFormatter(full=False)
+    file_formatter = SandboxFormatter(full=True)
 
     # File handler (only if we can write to the state directory)
     if use_file:
@@ -238,7 +265,7 @@ def _setup_logger(
                 encoding="utf-8",
             )
             file_handler.setLevel(logging.DEBUG)  # File gets everything
-            file_handler.setFormatter(formatter)
+            file_handler.setFormatter(file_formatter)
             file_handler.addFilter(lambda record: record.levelno >= logging.DEBUG)
             logger.addHandler(file_handler)
         except (PermissionError, OSError) as e:
@@ -260,7 +287,7 @@ def _setup_logger(
                     encoding="utf-8",
                 )
                 file_handler.setLevel(logging.DEBUG)
-                file_handler.setFormatter(formatter)
+                file_handler.setFormatter(file_formatter)
                 file_handler.addFilter(lambda record: record.levelno >= logging.DEBUG)
                 logger.addHandler(file_handler)
             except (PermissionError, OSError) as e2:
@@ -281,7 +308,7 @@ def _setup_logger(
     if use_console:
         console_handler = logging.StreamHandler(sys.stdout)
         console_handler.setLevel(log_level)
-        console_handler.setFormatter(formatter)
+        console_handler.setFormatter(console_formatter)
         logger.addHandler(console_handler)
 
     return logger

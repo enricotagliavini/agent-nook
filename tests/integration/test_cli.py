@@ -99,7 +99,9 @@ def test_quiet_flag_suppresses_info_output(test_sandbox_run) -> None:
 
     With --quiet the console log level is WARNING, so INFO lines such as
     "Running command" must not appear on stdout. A control run without
-    the flag confirms INFO lines are normally emitted.
+    the flag confirms INFO lines are normally emitted — but as a clean,
+    unprefixed message (the level-aware console formatter drops the
+    date/level prefix for DEBUG/INFO).
 
     Command tested:
         agent_nook --quiet run --config src/agent_nook/config/sandbox.yaml \
@@ -130,9 +132,12 @@ def test_quiet_flag_suppresses_info_output(test_sandbox_run) -> None:
 
     assert "hello world" in result.stdout, f"Expected 'hello world' in stdout, got: {result.stdout!r}"
 
-    assert "- INFO -" not in result.stdout, f"Expected no INFO log lines with --quiet, got: {result.stdout!r}"
+    # INFO is suppressed entirely under --quiet (console level is WARNING).
+    assert "Running command" not in result.stdout, (
+        f"Expected INFO output suppressed with --quiet, got: {result.stdout!r}"
+    )
 
-    # Control: without --quiet the INFO line is emitted.
+    # Control: without --quiet the INFO line is emitted, clean and unprefixed.
     control = run_command(
         "run",
         "--config",
@@ -146,7 +151,12 @@ def test_quiet_flag_suppresses_info_output(test_sandbox_run) -> None:
         f"Control run failed with return code {control.returncode}:\n  stdout: {control.stdout!r}\n  stderr: {control.stderr!r}"
     )
 
-    assert "- INFO -" in control.stdout, f"Expected an INFO log line without --quiet, got: {control.stdout!r}"
+    assert "Running command" in control.stdout, (
+        f"Expected the clean INFO line without --quiet, got: {control.stdout!r}"
+    )
+    assert "- INFO -" not in control.stdout, (
+        f"Expected a clean (unprefixed) INFO line without --quiet, got: {control.stdout!r}"
+    )
 
 
 @pytest.mark.integration
@@ -953,10 +963,18 @@ def _require_overlay_support() -> None:
 def _command_output(result) -> list[str]:
     """Return the sandboxed command's stdout lines, with agent-nook log lines removed.
 
-    The CLI logger writes INFO lines to stdout (``YYYY-MM-DD HH:MM:SS -
-    agent_nook ...``); strip them so only the command's own output remains.
+    The CLI logger writes to stdout. Full-format lines (WARNING+) are
+    ``YYYY-MM-DD HH:MM:SS - agent_nook ...``; clean INFO lines (DEBUG/INFO)
+    are bare messages such as ``Agent Nook v… — Running command …`` and
+    ``✓ Sandbox executed successfully``. Strip all of them so only the
+    command's own output remains.
     """
-    return [line for line in result.stdout.splitlines() if not re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} - ", line)]
+    log_line = re.compile(
+        r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} - "  # full (dated) format
+        r"|^Agent Nook v"                            # clean INFO run banner
+        r"|^✓ "                                      # clean INFO success line
+    )
+    return [line for line in result.stdout.splitlines() if not log_line.match(line)]
 
 
 @pytest.mark.integration

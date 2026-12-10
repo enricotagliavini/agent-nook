@@ -313,6 +313,8 @@ agent-nook logs -F -n 100
 | `--die-with-parent` | Kill sandbox child when parent dies (**default: on**) |
 | `--no-die-with-parent` | Keep sandbox alive after parent exits |
 
+Console log lines carry a `YYYY-MM-DD HH:MM:SS - agent_nook[<sandbox>] - <LEVEL> - ` prefix only for `WARNING` and above. `INFO`/`DEBUG` print as a clean, unprefixed message (e.g. `No images cached.`), so routine output stays readable while problems still stand out. The on-disk log file keeps the full prefix on every line. `-q`/`--verbose` still only change the level threshold.
+
 ## Configuration
 
 Configuration follows [XDG Base Directory Specification](https://specifications.freedesktop.org/basedir-spec/basedir-spec-latest.html).
