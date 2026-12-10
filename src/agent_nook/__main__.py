@@ -310,9 +310,6 @@ def main() -> int:
         parser.print_help()
         return 0
 
-    if args.verbose:
-        os.environ["PYTHONVERBOSE"] = "1"
-
     # Initialize logging early, before any modules are imported
     level = "DEBUG" if args.verbose else "WARNING" if args.quiet else "INFO"
     _setup_logging(level)
