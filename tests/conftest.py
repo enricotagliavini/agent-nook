@@ -1,8 +1,8 @@
 """Fixtures for pipx installation tests and XDG configuration setup."""
 
+import atexit
 import contextlib
 import fcntl
-import hashlib
 import os
 import shutil
 import subprocess
@@ -17,15 +17,42 @@ REPO = Path(__file__).resolve().parent.parent
 
 # Where the wheel + pipx install are shared across all pytest-xdist workers.
 # ``run_tests.sh`` creates a fresh mktemp tree and exports AGENT_NOOK_SHARED_BUILD
-# (removed on exit); a direct ``pytest`` invocation falls back to a deterministic
-# per-checkout dir under the OS temp dir. The fallback must be deterministic so
-# every xdist worker computes the same path without an env var, and per-checkout
-# (hashed from the repo path) so separate working copies don't collide. The whole
-# tree is throwaway -- pipx/wheel work never touches the real ``~/.local``.
-# ``hashlib`` is used, not the builtin ``hash`` (which is randomized per-process
-# and would not agree across workers).
-_repo_digest = hashlib.md5(str(REPO).encode("utf-8")).hexdigest()[:12]
-_SHARED_DIR = Path(os.environ.get("AGENT_NOOK_SHARED_BUILD") or (Path(tempfile.gettempdir()) / f"agent-nook-tests-{_repo_digest}"))
+# (removed on exit); honor it untouched, since the shell trap owns its cleanup.
+# A direct ``pytest`` invocation (no env var) mints a unique-per-run tree here,
+# publishes it via AGENT_NOOK_TESTS_SHARED so the xdist workers -- separate
+# processes that re-import this module -- inherit it and resolve the same tree,
+# and registers an atexit cleanup so a crash mid-build still leaves nothing
+# behind. The whole tree is throwaway -- pipx/wheel work never touches the real
+# ``~/.local``.
+#
+# Cleanup is an atexit handler registered only by the minting process, NOT a
+# session-scoped autouse fixture: pytest-xdist runs session fixtures in every
+# worker (each worker is its own session), so a fixture teardown would rmtree
+# this shared tree when the first worker finished -- deleting the installed
+# binary out from under the still-running workers. The minting process (the
+# master) exits only after all workers are reaped, so its atexit runs last.
+# Only SIGKILL, which no cleanup mechanism can outrun, can leave it behind.
+def _resolve_shared_dir() -> Path:
+    """Resolve the throwaway wheel/pipx tree shared across all xdist workers.
+
+    Returns the shell-provided ``AGENT_NOOK_SHARED_BUILD`` tree unchanged when
+    set. Otherwise mints a fresh unique-per-run tree under the OS temp dir,
+    exports it via ``AGENT_NOOK_TESTS_SHARED`` (so xdist workers inherit it),
+    and registers an ``atexit`` cleanup so the process never leaves it behind.
+    """
+    shell = os.environ.get("AGENT_NOOK_SHARED_BUILD")
+    if shell:
+        return Path(shell)
+    inherited = os.environ.get("AGENT_NOOK_TESTS_SHARED")
+    if inherited:
+        return Path(inherited)
+    minted = Path(tempfile.mkdtemp(prefix="agent-nook-tests-"))
+    os.environ["AGENT_NOOK_TESTS_SHARED"] = str(minted)
+    atexit.register(lambda: shutil.rmtree(minted, ignore_errors=True))
+    return minted
+
+
+_SHARED_DIR = _resolve_shared_dir()
 
 
 @contextlib.contextmanager

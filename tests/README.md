@@ -85,13 +85,24 @@ throwaway and never touches the real `~/.local`:
   `$TMPDIR` (default `/tmp`) and exports it as `AGENT_NOOK_SHARED_BUILD`, then
   removes it on exit (`trap ... EXIT`). Fresh each run, so the wheel is always
   rebuilt from the current source.
-- **Fallback**: a direct `pytest` invocation (no `run_tests.sh`) uses a
-  deterministic per-checkout dir under the OS temp dir
-  (`$TMPDIR`/`agent-nook-tests-<hash of the repo path>`). It is deterministic so
-  every xdist worker computes the same path without an env var, and per-checkout
-  so separate working copies don't collide. Because it persists across bare
-  `pytest` runs, a second run reuses the previously built wheel; use
-  `run_tests.sh` (or delete the dir) to force a rebuild.
+- **Fallback**: a direct `pytest` invocation (no `run_tests.sh`) mints a fresh
+  `mktemp -d` tree (unique per run) under the OS temp dir
+  (`$TMPDIR`/`agent-nook-tests-<random>`), exports it via a new
+  `AGENT_NOOK_TESTS_SHARED` env var, and removes it on exit. The env var is how
+  the tree is shared: pytest-xdist workers are separate processes that
+  re-import `conftest.py`, so they inherit `AGENT_NOOK_TESTS_SHARED` and resolve
+  the same tree without any deterministic hashing. Because the tree is ephemeral
+  (cleaned by an `atexit` handler registered only by the process that minted it
+  -- the master, which exits after all workers are reaped), a bare `pytest` run
+  always rebuilds the wheel from the current source and leaves nothing behind.
+
+Cleanup is an `atexit` handler registered only by the minting process, **not** a
+session-scoped autouse fixture: pytest-xdist runs session fixtures in every
+worker (each worker is its own session), so a fixture teardown would `rmtree`
+this shared tree when the first worker finished -- deleting the installed binary
+out from under the still-running workers. The minting process (the master) exits
+only after all workers are reaped, so its `atexit` runs last. Only `SIGKILL`
+(`kill -9`), which no cleanup mechanism can outrun, can leave the tree behind.
 
 Both paths are resolved by `_SHARED_DIR` in `tests/conftest.py`. The shared tree
 holds the built wheel, the pipx venv, the `pipx-bin` shims, and the pipx
@@ -303,13 +314,13 @@ def test_config_something(tmp_path: Path) -> None:
 
 Under `run_tests.sh` the shared build tree is a fresh `mktemp -d` dir each run
 (removed on exit), so the wheel is always rebuilt from the current source. A
-direct `pytest` run reuses the persistent per-checkout `$TMPDIR` fallback dir
-instead. Inside whichever tree, `_ensure_shared_artifacts()` builds the wheel
-from the current source once — clearing any stale `dist/` wheels first — and
-installs it via pipx once, then shares the wheel read-only by every xdist
-worker: exactly one build and one install, no manual cleaning of `dist/` needed.
-For a guaranteed-fresh wheel on a bare `pytest` run, delete the fallback dir
-first.
+direct `pytest` run mints an equivalent fresh tree itself (via
+`AGENT_NOOK_TESTS_SHARED`, removed on exit by an `atexit` handler), so it too
+rebuilds from the current source and leaves no trace behind. Inside whichever
+tree, `_ensure_shared_artifacts()` builds the wheel from the current source once
+— clearing any stale `dist/` wheels first — and installs it via pipx once, then
+shares the wheel read-only by every xdist worker: exactly one build and one
+install, no manual cleaning of `dist/` needed.
 
 ## Best Practices
 
