@@ -50,7 +50,12 @@ def _run_ok(test_sandbox_run: callable, *extra: str, script: str) -> str:
         test_sandbox_run: The shared installed-binary runner.
         *extra: Extra ``agent-nook run`` arguments (e.g. ``"--oci-image", ref``).
         script: Shell source executed inside the sandbox (alpine ships busybox
-            ``sh``, not python3).
+            ``sh``, not python3). The command is invoked as the absolute path
+            ``/bin/sh``: bubblewrap resolves the run command to an absolute path
+            via the host PATH (e.g. ``/usr/bin/sh``) and then execs that path
+            inside the sandbox root, which a minimal image like alpine does not
+            contain — a bare ``sh`` therefore fails with "No such file or
+            directory".
 
     Returns:
         The sandboxed command's stdout.
@@ -58,7 +63,7 @@ def _run_ok(test_sandbox_run: callable, *extra: str, script: str) -> str:
     Raises:
         AssertionError: If the sandboxed command does not exit 0.
     """
-    result = test_sandbox_run("run", *extra, "sh", "-c", script)
+    result = test_sandbox_run("run", *extra, "/bin/sh", "-c", script)
     assert result.returncode == 0, f"Command failed: {result.returncode}\n  stdout: {result.stdout!r}\n  stderr: {result.stderr!r}"
     return result.stdout
 
@@ -76,7 +81,7 @@ def _pooled_alpine(test_runner) -> str:
     if not _network_available():
         pytest.skip("network is unavailable; cannot pull the OCI image")
 
-    result = test_runner("run", "--oci-image", ALPINE_REF, "--pull", "newer", "sh", "-c", "exit 0")
+    result = test_runner("run", "--oci-image", ALPINE_REF, "--pull", "newer", "/bin/sh", "-c", "exit 0")
     assert result.returncode == 0, f"Initial alpine pull/materialization failed: {result.returncode}\n  stderr: {result.stderr!r}"
     return ALPINE_REF
 
@@ -89,7 +94,7 @@ def test_alpine_is_root(test_sandbox_run, _pooled_alpine) -> None:
     fixture) mounts ``ro-bind / /``; ``--oci-image`` must win that root so the
     image — not the host root — is what runs here.
     """
-    out = _run_ok(test_sandbox_run, "--oci-image", _pooled_alpine, "--pull", "never", script="cat /etc/os-release")
+    out = _run_ok(test_sandbox_run, "--oci-image", _pooled_alpine, "--pull", "never", script="/bin/cat /etc/os-release")
     assert "alpine" in out.lower(), f"Expected alpine as the root, got: {out!r}"
 
 
@@ -105,7 +110,7 @@ def test_writable_overlay_persists(test_sandbox_run, _pooled_alpine) -> None:
     assert upper_marker.exists(), f"Marker was not written to the writable overlay upper/: {cache_root}"
 
     # Second run (no write): the marker must still be present (persistent overlay).
-    out = _run_ok(test_sandbox_run, "--oci-image", _pooled_alpine, "--pull", "never", script=f"cat /{_MARKER}")
+    out = _run_ok(test_sandbox_run, "--oci-image", _pooled_alpine, "--pull", "never", script=f"/bin/cat /{_MARKER}")
     assert "hi" in out, f"Marker did not persist across runs, got: {out!r}"
 
     # The cached image (lower/) is never modified: the marker is absent from it.
@@ -127,7 +132,7 @@ def test_pull_never_errors_when_uncached(test_sandbox_run) -> None:
     # A unique, definitely-uncached reference so no prior test in the session
     # could have materialized it.
     uncached = "docker://alpine:3.19-e2e-never-uncached"
-    result = test_sandbox_run("run", "--oci-image", uncached, "--pull", "never", "sh", "-c", "exit 0")
+    result = test_sandbox_run("run", "--oci-image", uncached, "--pull", "never", "/bin/sh", "-c", "exit 0")
 
     assert result.returncode != 0, f"Expected failure for uncached image with pull=never, got success: {result.stdout}{result.stderr}"
     combined = result.stdout + result.stderr
@@ -173,6 +178,6 @@ def test_oci_mount_wins_over_config_ro_bind_root(tmp_path, test_sandbox_run, _po
         _pooled_alpine,
         "--pull",
         "never",
-        script="cat /etc/os-release",
+        script="/bin/cat /etc/os-release",
     )
     assert "alpine" in out.lower(), f"oci mount did not win the root; got: {out!r}"

@@ -9,6 +9,7 @@ from agent_nook.config.config import CapabilitySet
 from agent_nook.config.config import Mount
 from agent_nook.config.config import NamespaceSet
 from agent_nook.config.config import SandboxConfig
+from agent_nook.sandbox.builder import _DEFAULT_SANDBOX_PATH
 from agent_nook.sandbox.builder import BwrapBuilder
 from agent_nook.socket_factory import SocketMount
 
@@ -438,8 +439,7 @@ def test_builder_unset_vars_ALL_with_whitespace():
     cmd = builder.build(["echo", "hello"])
 
     assert "--clearenv" in cmd
-    # Make sure --clearenv is the only env-related flag
-    clearenv_idx = cmd.index("--clearenv")
+    # ALL maps to --clearenv, never to repeated --unsetenv entries.
     assert "--unsetenv" not in cmd
 
 
@@ -528,3 +528,61 @@ def test_builder_socket_and_stub_wiring():
     stub_idx = next(i for i in range(len(cmd) - len(stub_wiring) + 1) if cmd[i : i + len(stub_wiring)] == stub_wiring)
     assert socket_idx < stub_idx, "socket mounts must be wired before the stub bind-mount"
     assert cmd[stub_idx + len(stub_wiring) :] == ["python3", "/run/stdio_stub.py"]
+
+
+def _path_setenv_value(cmd: list[str]) -> str | None:
+    """Return the value of the first ``--setenv PATH`` in the command, or None."""
+    if "--setenv" not in cmd:
+        return None
+    idx = cmd.index("--setenv")
+    return cmd[idx + 2] if cmd[idx + 1] == "PATH" else None
+
+
+def test_builder_default_path_value_is_system_path():
+    """The injected default PATH is the standard system PATH (systemd/container style)."""
+    assert _DEFAULT_SANDBOX_PATH == "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def test_builder_leaves_inherited_path_untouched(monkeypatch):
+    """A PATH already present in the environment is not overridden."""
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    config = SandboxConfig(name="t", mounts=[Mount(type="dir", target="/w")])
+    cmd = BwrapBuilder(config).build(["echo", "hi"])
+    assert _path_setenv_value(cmd) is None
+
+
+def test_builder_injects_default_path_when_no_path_in_env(monkeypatch):
+    """With no inherited PATH and no config PATH, a minimal default is injected."""
+    monkeypatch.delenv("PATH", raising=False)
+    config = SandboxConfig(name="t", mounts=[Mount(type="dir", target="/w")])
+    cmd = BwrapBuilder(config).build(["echo", "hi"])
+    assert _path_setenv_value(cmd) == _DEFAULT_SANDBOX_PATH
+
+
+def test_builder_injects_default_path_when_all_cleared(monkeypatch):
+    """--unset-env ALL without a PATH in env_vars still yields a usable default PATH."""
+    monkeypatch.delenv("PATH", raising=False)
+    config = SandboxConfig(name="t", mounts=[Mount(type="dir", target="/w")], unset_vars="ALL")
+    cmd = BwrapBuilder(config).build(["echo", "hi"])
+    assert _path_setenv_value(cmd) == _DEFAULT_SANDBOX_PATH
+
+
+def test_builder_injects_default_path_when_path_explicitly_unset(monkeypatch):
+    """--unsetenv PATH without a config PATH yields a minimal default PATH."""
+    monkeypatch.delenv("PATH", raising=False)
+    config = SandboxConfig(name="t", mounts=[Mount(type="dir", target="/w")], unset_vars="PATH")
+    cmd = BwrapBuilder(config).build(["echo", "hi"])
+    assert _path_setenv_value(cmd) == _DEFAULT_SANDBOX_PATH
+
+
+def test_builder_env_vars_path_wins_over_clear(monkeypatch):
+    """A PATH provided via env_vars is used even when ALL is cleared."""
+    monkeypatch.delenv("PATH", raising=False)
+    config = SandboxConfig(
+        name="t",
+        mounts=[Mount(type="dir", target="/w")],
+        unset_vars="ALL",
+        env_vars={"PATH": "/from-config"},
+    )
+    cmd = BwrapBuilder(config).build(["echo", "hi"])
+    assert _path_setenv_value(cmd) == "/from-config"

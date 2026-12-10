@@ -35,6 +35,7 @@ with a clear message pointing to the root cause.
 
 from __future__ import annotations
 
+import os
 from collections import defaultdict
 from collections import deque
 from dataclasses import dataclass
@@ -149,6 +150,13 @@ def build_mounts_order(config: SandboxConfig) -> list[list[str]]:
         result.append(mount_args[target])
 
     return result
+
+
+# Minimal system PATH injected into the sandbox only when it would otherwise
+# run with no PATH at all (see BwrapBuilder.build). Without a PATH, bwrap
+# cannot resolve bare command names, so every command fails. Mirrors the
+# default PATH systemd and container runtimes set when none is defined.
+_DEFAULT_SANDBOX_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 
 @dataclass
@@ -290,6 +298,15 @@ class BwrapBuilder:
         # Set environment variables
         for key, value in self._config.env_vars.items():
             args.extend(["--setenv", key, str(value)])
+
+        # Ensure a PATH exists so bwrap can resolve bare command names. Only
+        # inject a minimal default when the final environment would have none
+        # (cleared via --unset-env ALL, unset via --unsetenv PATH, or never
+        # inherited from the host); a PATH already present is left untouched.
+        unset_parts = self._config.unset_vars.split() if self._config.unset_vars else []
+        path_cleared = any(part.upper() == "ALL" for part in unset_parts) or any(part.upper() == "PATH" for part in unset_parts)
+        if "PATH" not in self._config.env_vars and (path_cleared or "PATH" not in os.environ):
+            args.extend(["--setenv", "PATH", _DEFAULT_SANDBOX_PATH])
 
         # Runtime socket mounts: bind each generated host socket into /run and
         # point STDIO_SOCKET_PATH (or its numbered form) at that path.
