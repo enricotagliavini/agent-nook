@@ -49,6 +49,7 @@ import subprocess
 import tarfile
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -59,10 +60,15 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DigestLookupError",
+    "ImageRecord",
     "OCIError",
+    "PullResult",
     "cleanup",
     "extract_merged",
+    "list_images",
     "materialize",
+    "pull_image",
+    "remove_image",
     "resolve_digest",
     "sweep",
 ]
@@ -85,6 +91,37 @@ class OCIError(RuntimeError):
 
 class DigestLookupError(RuntimeError):
     """Raised when the image manifest digest cannot be resolved (e.g. offline)."""
+
+
+@dataclass(frozen=True)
+class ImageRecord:
+    """A single row of :func:`list_images`: an image's folder name and meta fields.
+
+    ``reference`` (and the meta fields it implies) are ``None`` for an orphaned
+    folder — one that exists but has no valid ``meta.json`` (e.g. a killed run
+    before publish) — so it can still be listed and removed.
+    """
+
+    name: str
+    reference: str | None
+    digest: str | None
+    platform: str | None
+    updated_at: str | None
+
+
+@dataclass(frozen=True)
+class PullResult:
+    """The outcome of :func:`pull_image`: where it landed and what it did.
+
+    ``action`` is ``"pulled"`` when a new image was fetched/extracted, or
+    ``"up-to-date"`` when the cached copy was reused (unchanged digest, an
+    explicit ``never`` hit, or an offline-with-cache fallback).
+    """
+
+    image_dir: str
+    reference: str
+    digest: str | None
+    action: str
 
 
 # ───────────────────────────────────────────────────────────────────────────────
@@ -117,32 +154,59 @@ def _cache_dir(cache_dir: str | os.PathLike[str] | None = None) -> Path:
     return base / "agent-nook"
 
 
-def _sanitize_ref(reference: str) -> str:
-    """Turn an OCI reference into a filesystem-safe directory name.
+def _sanitize_name(name: str) -> str:
+    """Turn a reference or user-supplied name into a filesystem-safe directory name.
 
-    Strips the transport prefix (``docker://``, ``oci:``, ``file:``) and
-    replaces anything that is not ``[A-Za-z0-9._-]`` with ``_``, collapsing
-    repeats so the result is a stable, collision-free directory name.
+    Replaces anything that is not ``[A-Za-z0-9._-]`` with ``_``, collapsing
+    repeats so the result is a stable, collision-free directory name. Dots are
+    replaced too (not just stripped): this avoids ``.``/``..`` directory names
+    and keeps the result uniform, at the cost of the negligible
+    ``foo.bar`` / ``foo_bar`` collision.
     """
-    ref = reference
-    for prefix in ("docker://", "oci:", "file:"):
-        if ref.startswith(prefix):
-            ref = ref[len(prefix) :]
-            break
-    # Replace anything that is not alphanumeric or ``-``/``_`` with ``_``. Dots
-    # are replaced too (not just stripped): this avoids ``.``/``..`` directory
-    # names and keeps the result uniform, at the cost of the negligible
-    # ``foo.bar`` / ``foo_bar`` collision.
-    sanitized = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in ref)
+    sanitized = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in name)
     while "__" in sanitized:
         sanitized = sanitized.replace("__", "_")
     sanitized = sanitized.strip("_")
     return sanitized or "image"
 
 
+def _sanitize_ref(reference: str) -> str:
+    """Turn an OCI reference into a filesystem-safe directory name.
+
+    Strips the transport prefix (``docker://``, ``oci:``, ``file:``) then applies
+    the same fs-safety transform as :func:`_sanitize_name`.
+    """
+    ref = reference
+    for prefix in ("docker://", "oci:", "file:"):
+        if ref.startswith(prefix):
+            ref = ref[len(prefix) :]
+            break
+    return _sanitize_name(ref)
+
+
 def _image_dir(cache: Path, reference: str) -> Path:
     """Return the per-image cache directory ``<cache>/oci/<sanitized-ref>``."""
     return cache / "oci" / _sanitize_ref(reference)
+
+
+def _resolve_image_target(cache: Path, target: str) -> tuple[str, Path, str | None]:
+    """Resolve a ``--oci-image`` / ``rm`` target to ``(reference, image_dir, platform)``.
+
+    Name-first: if ``<cache>/oci/<target>`` already exists as an image folder,
+    return the image's **stored** ``meta.reference`` (the real registry URI — a
+    bare folder name is not a valid registry reference, so the digest check must
+    run against it), that folder, and the stored platform. ``stored_reference``
+    falls back to ``target`` when the folder has no usable meta. Otherwise treat
+    ``target`` as a URI and return ``(target, <cache>/oci/<sanitized-target>,
+    None)``.
+    """
+    folder = cache / "oci" / target
+    if folder.is_dir():
+        meta = _read_meta(folder)
+        reference = (meta or {}).get("reference") or target
+        platform = (meta or {}).get("platform")
+        return reference, folder, platform
+    return target, _image_dir(cache, target), None
 
 
 def _staging_dir(cache: Path) -> Path:
@@ -593,13 +657,15 @@ def materialize(
 ) -> tuple[str, str, str]:
     """Materialize an OCI mount's image and return ``(lower, upper, work)`` paths.
 
-    Policy-aware (podman ``--pull`` style):
+    This is a thin Mount-facing wrapper: it resolves the image target
+    (name-first, so ``run --oci-image <name>`` reuses a pulled image by rewriting
+    the folder name to its stored URI for the digest check), then delegates the
+    policy-aware pull/extract to :func:`_materialize_core`.
 
-    - ``never`` (default): never contact the registry. Use the cached image;
-      error if it is not cached.
-    - ``newer``: resolve the digest (network). If unchanged, use the cache; if
-      newer (or uncached), pull + extract + publish. On a network failure with
-      no cache, error; with a cache, warn and reuse it.
+    Policy-aware (podman ``--pull`` style); see :func:`_materialize_core` for the
+    per-policy semantics. ``never`` (default): never contact the registry; error
+    if uncached. ``newer``: pull only when the digest changed or the image is
+    uncached; warn and reuse on a network failure with a cache.
 
     Args:
         mount: The validated ``oci`` :class:`~agent_nook.config.config.Mount`.
@@ -624,53 +690,114 @@ def materialize(
             no cached digest exists.
     """
     cache = _cache_dir(cache_dir)
-    image_dir = _image_dir(cache, mount.image)
+    reference, image_dir, stored_platform = _resolve_image_target(cache, mount.image)
+    # A named-image reuse (folder exists) was materialized against the stored
+    # platform; a URI target uses the mount's requested platform.
+    platform = stored_platform if stored_platform is not None else mount.platform
+    policy = mount.pull if pull is None else pull
+    if policy is None:
+        policy = "never"
+    reset_val = mount.reset if reset is None else reset
+    _materialize_core(reference, image_dir, policy=policy, platform=platform, reset=reset_val)
+    return str(image_dir / "lower"), str(image_dir / "upper"), str(image_dir / "work")
+
+
+def _materialize_core(
+    reference: str,
+    image_dir: Path,
+    *,
+    policy: str,
+    platform: str | None = None,
+    reset: bool = False,
+) -> bool:
+    """Apply the pull policy to a cached image; return whether a pull happened.
+
+    Policy-aware (podman ``--pull`` style):
+
+    - ``never``: never contact the registry. Use the cached image; error if it is
+      uncached.
+    - ``newer``: resolve the digest (network). If unchanged, reuse the cache; if
+      newer (or uncached), pull + extract + publish. On a network failure with a
+      cache, warn and reuse it; with no cache, error.
+    - ``always``: pull + extract + publish unconditionally (ignore the cached
+      digest). Falls back to the cached image (with a warning) when offline with
+      a copy, and errors only when uncached.
+
+    ``newer`` and ``always`` share the same digest resolution and offline
+    fallback; ``always`` differs only by not short-circuiting to a reuse when the
+    online digest matches the cache.
+
+    Args:
+        reference: The OCI reference — a real registry URI (already rewritten to
+            one by the caller when the target was a folder name).
+        image_dir: The per-image cache directory.
+        policy: One of ``never`` / ``newer`` / ``always``.
+        platform: Optional ``os/arch`` selector.
+        reset: When True, discard the persistent overlay (``upper/`` and
+            ``work/``) before applying the policy, keeping the cached image
+            (``lower/``). A no-op when ``lower/`` is absent.
+
+    Returns:
+        ``True`` if a pull + extract + publish happened, ``False`` if the cached
+        image was reused as-is.
+
+    Raises:
+        OCIError: If the image cannot be pulled, extracted, or published, or if
+            ``never`` / ``newer`` / ``always`` is requested for an uncached image
+            that is offline (cannot be fetched).
+        DigestLookupError: If ``newer`` is requested, the network is down, and
+            no cached digest exists.
+    """
+    image_dir = Path(image_dir)
     lower = image_dir / "lower"
-    upper = image_dir / "upper"
-    work = image_dir / "work"
 
-    # ``reset`` defaults to the mount's own value (like ``pull``), resolved
-    # here so callers may override it explicitly.
-    if reset is None:
-        reset = mount.reset
-
-    # Discard the persistent overlay (accumulated writes) before the policy
-    # runs, starting the next run clean from the cached image. The cached
-    # image (lower/) is kept; a re-pull below would discard upper/ anyway, so
-    # this only matters for the up-to-date path. A no-op when lower/ is absent.
+    # ``reset`` (like ``pull``) is resolved by the caller; when True, discard the
+    # accumulated writes before the policy runs, starting the next run clean from
+    # the cached image. A re-pull below would discard upper/ anyway, so this only
+    # matters for the up-to-date path. A no-op when lower/ is absent.
     if reset and lower.exists():
         _reset_oci_state(image_dir)
 
-    policy = mount.pull if pull is None else pull
     if policy is None:
         policy = "never"
     meta = _read_meta(image_dir)
 
     if policy == "never":
         if lower.exists() and meta is not None:
-            return str(lower), str(upper), str(work)
+            return False
         raise OCIError(
-            f"image '{mount.image}' is not cached and pull='never'; re-run with --pull newer (or set pull: newer) to fetch it"
+            f"image '{reference}' is not cached and pull='never'; re-run with --pull newer (or set pull: newer) to fetch it"
         )
 
-    # policy == "newer": resolve the digest, comparing against the cache.
-    platform = mount.platform
+    # Resolve the digest, with an offline fallback to the cached digest when a
+    # copy exists. Both ``newer`` and ``always`` do this; they differ only in
+    # whether an online digest forces a re-pull.
     try:
-        digest = _resolve_digest(mount.image, platform)
+        digest = _resolve_digest(reference, platform)
+        online = True
     except DigestLookupError as exc:
         if meta is None:
-            raise OCIError(f"no network to resolve '{mount.image}' and it is not cached: {exc}") from exc
-        _log().warning("skopeo unavailable (%s); using cached image", exc)
-        up_to_date = True
+            raise OCIError(f"no network to resolve '{reference}' and it is not cached: {exc}") from exc
+        _log().warning("skopeo unavailable (%s); using cached digest", exc)
         digest = meta["manifest_digest"]
-    else:
-        up_to_date = meta is not None and meta.get("manifest_digest") == digest
+        online = False
 
+    # Offline: nothing can be pulled, so both policies reuse the cached image.
+    if not online:
+        return False
+
+    if policy == "always":
+        _pull_and_extract(image_dir, reference, digest, platform)
+        return True
+
+    # policy == "newer": pull only when the digest changed, or the image is
+    # uncached / has no published lower yet.
+    up_to_date = meta is not None and meta.get("manifest_digest") == digest
     if up_to_date and lower.exists():
-        return str(lower), str(upper), str(work)
+        return False
 
-    _pull_and_extract(image_dir, mount.image, digest, platform)
-    return str(image_dir / "lower"), str(image_dir / "upper"), str(image_dir / "work")
+    _pull_and_extract(image_dir, reference, digest, platform)
+    return True
 
 
 def _pull_and_extract(image_dir: Path, reference: str, digest: str, platform: str | None) -> None:
@@ -722,3 +849,138 @@ def cleanup(cache_dir: str | None = None, reference: str | None = None) -> None:
         return
     image_dir = _image_dir(cache, reference)
     _chmod_remove(image_dir)
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# Local image store management (the `image pull` / `list` / `rm` subcommand)
+# ───────────────────────────────────────────────────────────────────────────────
+def pull_image(
+    reference: str,
+    *,
+    name: str | None = None,
+    policy: str = "newer",
+    platform: str | None = None,
+    cache_dir: str | None = None,
+    reset: bool | None = None,
+) -> PullResult:
+    """Pull or update an image in the local cache and return a :class:`PullResult`.
+
+    Resolves the target folder: ``name`` if given (made filesystem-safe), else
+    ``_sanitize_ref(reference)``. Applies the pull policy (``never`` / ``newer``
+    / ``always``) via :func:`_materialize_core`, records ``meta.json`` (storing
+    the original ``reference`` so the image can be identified by reference even
+    when a ``--name`` was used), and returns the outcome.
+
+    Args:
+        reference: The OCI reference (e.g. ``"docker://alpine:3.19"``). Recorded
+            in ``meta.json.reference``.
+        name: Optional folder name (else inferred from ``reference`` as
+            ``_sanitize_ref(reference)``). Made filesystem-safe.
+        policy: ``never`` (use the cache, error if uncached), ``newer`` (default;
+            pull only when the digest changed or the image is uncached), or
+            ``always`` (always pull).
+        platform: Optional ``os/arch`` selector.
+        cache_dir: Optional cache root (defaults to ``$XDG_CACHE_HOME/agent-nook``).
+        reset: When True, discard the persistent overlay before pulling.
+
+    Returns:
+        A :class:`PullResult` with ``action`` == ``"pulled"`` or ``"up-to-date"``.
+
+    Raises:
+        OCIError: On an invalid policy, or an offline-with-uncached pull.
+    """
+    cache = _cache_dir(cache_dir)
+    if policy not in ("never", "newer", "always"):
+        raise OCIError(f"invalid pull policy: {policy!r} (expected one of never, newer, always)")
+    target_name = _sanitize_name(name) if name else _sanitize_ref(reference)
+    image_dir = cache / "oci" / target_name
+    pulled = _materialize_core(reference, image_dir, policy=policy, platform=platform, reset=bool(reset))
+    meta = _read_meta(image_dir)
+    digest = meta.get("manifest_digest") if meta else None
+    return PullResult(
+        image_dir=str(image_dir),
+        reference=reference,
+        digest=digest,
+        action="pulled" if pulled else "up-to-date",
+    )
+
+
+def list_images(cache_dir: str | None = None) -> list[ImageRecord]:
+    """Return every cached image as an :class:`ImageRecord`, sorted by name.
+
+    Scans ``<cache>/oci/*/meta.json``. An orphan folder (present but meta
+    missing/corrupt, e.g. a killed run before publish) is reported with
+    ``reference=None`` so it can still be listed and removed. A missing/absent
+    cache yields ``[]``.
+    """
+    cache = _cache_dir(cache_dir)
+    oci_dir = cache / "oci"
+    records: list[ImageRecord] = []
+    if oci_dir.is_dir():
+        for image_dir in oci_dir.iterdir():
+            if not image_dir.is_dir():
+                continue
+            meta = _read_meta(image_dir)
+            if meta is None:
+                records.append(ImageRecord(name=image_dir.name, reference=None, digest=None, platform=None, updated_at=None))
+                continue
+            records.append(
+                ImageRecord(
+                    name=image_dir.name,
+                    reference=meta.get("reference"),
+                    digest=meta.get("manifest_digest"),
+                    platform=meta.get("platform"),
+                    updated_at=meta.get("updated_at"),
+                )
+            )
+    records.sort(key=lambda record: record.name)
+    return records
+
+
+def remove_image(name: str, cache_dir: str | None = None) -> Path | None:
+    """Remove an image's folder from the cache; return the removed path or ``None``.
+
+    Resolves ``name`` name-first, matching :func:`_resolve_image_target`:
+
+    1. an exact folder ``<cache>/oci/<name>`` (a previously-pulled image name);
+       else
+    2. a folder whose ``meta.reference`` equals ``name`` exactly (a stored URI);
+       else
+    3. a folder whose ``_sanitize_ref(reference)`` equals ``_sanitize_ref(name)``
+       (handles the ``alpine:3.19`` vs ``docker://alpine:3.19`` transport
+       discrepancy).
+
+    Non-interactive: no confirmation prompt. Returns the removed path, or
+    ``None`` if no image matches.
+    """
+    cache = _cache_dir(cache_dir)
+    oci_dir = cache / "oci"
+    if not oci_dir.is_dir():
+        return None
+
+    # 1. Exact folder (a previously-pulled image name).
+    exact = oci_dir / name
+    if exact.is_dir():
+        _chmod_remove(exact)
+        return exact
+
+    # 2. Exact stored reference.
+    for image_dir in oci_dir.iterdir():
+        if not image_dir.is_dir():
+            continue
+        meta = _read_meta(image_dir)
+        if meta and meta.get("reference") == name:
+            _chmod_remove(image_dir)
+            return image_dir
+
+    # 3. Sanitized-reference match (transport prefix differences).
+    ref_norm = _sanitize_ref(name)
+    for image_dir in oci_dir.iterdir():
+        if not image_dir.is_dir():
+            continue
+        meta = _read_meta(image_dir)
+        if meta and meta.get("reference") and _sanitize_ref(meta["reference"]) == ref_norm:
+            _chmod_remove(image_dir)
+            return image_dir
+
+    return None

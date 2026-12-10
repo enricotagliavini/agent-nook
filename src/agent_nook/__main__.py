@@ -96,8 +96,8 @@ def _setup_logging(level: str) -> None:
     logger.debug("Logger initialized")
 
 
-def main() -> int:
-    """Main entry point."""
+def _build_parser() -> argparse.ArgumentParser:
+    """Build the agent-nook argument parser (extracted for testability)."""
     parser = argparse.ArgumentParser(
         prog="agent-nook",
         description="A lightweight bwrap sandbox for AI agents",
@@ -269,6 +269,41 @@ def main() -> int:
     list_parser = subparsers.add_parser("list", help="List available sandboxes")
     list_parser.add_argument("--verbose", "-v", action="store_true", help="Show details")
 
+    # image command: local OCI image store management (pull / list / rm). These
+    # operate on the shared cache that `run --oci-image` materializes into.
+    image_parser = subparsers.add_parser("image", help="Manage local OCI images (pull/list/rm)")
+    image_subparsers = image_parser.add_subparsers(dest="image_command", help="Image subcommand")
+
+    # image pull
+    image_pull_parser = image_subparsers.add_parser("pull", help="Pull/update an image into the local cache")
+    image_pull_parser.add_argument("oci_uri", metavar="OCI_URI", help="OCI reference (docker://, oci:, or file:)")
+    image_pull_parser.add_argument(
+        "--policy",
+        choices=["never", "newer", "always"],
+        default="newer",
+        metavar="POLICY",
+        help="Pull policy: never (use cache, error if uncached), newer (default; pull only when the digest changed), always (always pull)",
+    )
+    image_pull_parser.add_argument(
+        "--name",
+        metavar="IMAGE_NAME",
+        default=None,
+        help="Folder name for the image (else inferred from the URI as its sanitized reference)",
+    )
+
+    # image list
+    image_subparsers.add_parser("list", help="List cached images")
+
+    # image rm
+    image_rm_parser = image_subparsers.add_parser("rm", help="Remove an image from the local cache")
+    image_rm_parser.add_argument("image_name", metavar="IMAGE_NAME", help="Image name (folder) or reference to remove")
+
+    return parser
+
+
+def main() -> int:
+    """Main entry point."""
+    parser = _build_parser()
     args = parser.parse_args()
 
     if args.subcommand is None:
@@ -308,6 +343,8 @@ def _dispatch_command(args: argparse.Namespace) -> int:
         return _cmd_logs(args)
     elif subcommand == "list":
         return _cmd_list(args)
+    elif subcommand == "image":
+        return _cmd_image(args)
     else:
         print(f"Unknown command: {subcommand}", file=sys.stderr)
         return 1
@@ -467,6 +504,70 @@ def _cmd_list(args: argparse.Namespace) -> int:
     logger.info("Create a sandbox by editing ~/.config/agent-nook/sandbox.yaml")
     logger.info("or by adding entries to the --mounts option.")
 
+    return 0
+
+
+def _cmd_image(args: argparse.Namespace) -> int:
+    """Handle the `image` subcommand (pull / list / rm) against the shared cache."""
+    from agent_nook.sandbox import oci
+
+    logger = logging.getLogger("agent_nook")
+    command = getattr(args, "image_command", None)
+    if command == "pull":
+        return _cmd_image_pull(args, oci, logger)
+    if command == "list":
+        return _cmd_image_list(args, oci, logger)
+    if command == "rm":
+        return _cmd_image_rm(args, oci, logger)
+    logger.error("No image subcommand specified. Use 'pull', 'list', or 'rm'.")
+    logger.info("Run 'agent-nook image --help' for usage.")
+    return 1
+
+
+def _cmd_image_pull(args, oci, logger) -> int:
+    """`image pull`: pull/update an image into the local cache."""
+    try:
+        result = oci.pull_image(args.oci_uri, name=args.name, policy=args.policy)
+    except oci.OCIError as exc:
+        logger.error("Failed to pull image: %s", exc)
+        return 1
+    if result.action == "pulled":
+        logger.info("Pulled %s -> %s (digest %s)", result.reference, result.image_dir, result.digest)
+    else:
+        logger.info("Image already up to date: %s (digest %s)", result.reference, result.digest)
+    return 0
+
+
+def _cmd_image_list(args, oci, logger) -> int:
+    """`image list`: list every cached image."""
+    try:
+        records = oci.list_images()
+    except Exception:
+        logger.exception("Failed to list images")
+        return 1
+    if not records:
+        logger.info("No images cached.")
+        return 0
+    logger.info("Cached images (%d):", len(records))
+    for record in records:
+        logger.info(
+            "  %s  ref=%s  digest=%s  platform=%s  updated=%s",
+            record.name,
+            record.reference or "-",
+            record.digest or "-",
+            record.platform or "-",
+            record.updated_at or "-",
+        )
+    return 0
+
+
+def _cmd_image_rm(args, oci, logger) -> int:
+    """`image rm`: remove an image from the local cache (name-first, non-interactive)."""
+    removed = oci.remove_image(name=args.image_name)
+    if removed is None:
+        logger.error("No image named '%s' found.", args.image_name)
+        return 1
+    logger.info("Removed image: %s (%s)", args.image_name, removed)
     return 0
 
 

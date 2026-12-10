@@ -12,7 +12,8 @@ A lightweight sandbox for AI agents using **[bubblewrap](https://github.com/cont
 A simple sandbox for AI agents, built on top of **[bubblewrap](https://github.com/containers/bubblewrap)** — the low-level sandboxing tool at the core of [Flatpak](https://flatpak.org/).
 
 Unlike full container systems (podman, docker, apptainer), this is:
-- **No dedicated image required** — sandbox starts from the host filesystem
+- **Runs off the host filesystem by default** — zero setup, no image to download; the sandbox starts from the host OS
+- **Or any standard OCI image** — root the sandbox on a `docker://`, `oci:`, or `file:` image (self-contained, reproducible root) with a writable overlay on top
 - **No root required** — works with unprivileged users
 - **Lightweight & fast** — minimal overhead, no daemon required
 - **Easy to install** — python based, minimal dependencies (Python + PyYAML + zstandard), pip or pipx install
@@ -65,7 +66,7 @@ agent-nook run echo hello from sandbox
 | Concern | Choice | Why |
 |---------|--------|-----|
 | Sandboxing | Bubblewrap | Low-level, no root, no daemon, Flatpak-proven |
-| Images | Optional | Keep it simple; the sandbox can use host filesystem, or, if desired, also a custom image |
+| Images | Optional | The sandbox roots on the host filesystem (no download) **or** on any standard OCI image (`docker://`, `oci:`, `file:`), materialized read-only under a writable overlay |
 | Runtime | None | bwrap has no background service |
 | Config format | YAML | Human-readable, standard for config files |
 | Logging | `logging` module + XDG | Standard library, no dependencies |
@@ -190,6 +191,7 @@ agent-nook run echo hello
 | `status` | Show agent-nook status |
 | `logs` | Show recent logs (live follow with `-f`) |
 | `list` | List available sandboxes |
+| `image` | Manage local OCI images (`image pull` / `image list` / `image rm`) |
 
 ### Running a command in a sandbox
 
@@ -293,8 +295,8 @@ agent-nook logs -F -n 100
 | `--ro-overlay DEST` | Read-only overlayfs mount from at least two preceding `--overlay-src` layers (repeat for multiple) |
 | `--tmp-overlay DEST` | Overlayfs mount from preceding `--overlay-src` layers with non-persistent writes (repeat for multiple) |
 | `--overlay-src SRC` | Lower layer for the next `--overlay`/`--ro-overlay`/`--tmp-overlay` (repeat for multiple) |
-| `--oci-image REF` | Run the sandbox with this OCI image as the root (`REF` is `docker://`, `oci:`, or `file:`); materialized as a read-only root with a writable overlay on top (set `platform`/`persist`/`reset` in the config file). Wins over any "/" mount in the config file; there is only one root. |
-| `--pull POLICY` | Pull policy for oci mounts: `never` (use cache only) or `newer` (auto-pull when the image digest changed; overrides config) |
+| `--oci-image REF` | Run the sandbox with this OCI image as the root (`REF` is `docker://`, `oci:`, or `file:`); materialized as a read-only root with a writable overlay on top (set `platform`/`persist`/`reset` in the config file). If `REF` matches the name of a previously pulled image, that image is reused. Wins over any "/" mount in the config file; there is only one root. |
+| `--pull POLICY` | Pull policy for oci mounts: `never` (use cache only) or `newer` (auto-pull when the image digest changed; overrides config). To manage the image store itself (pull ahead of time under a name, list, or remove), use the `image` subcommand (see [Image management](#image-management)) |
 | `--env KEY=VALUE` | Set environment variable (repeat for multiple) |
 | `--unset-env KEY` | Unset environment variable (repeat for multiple) |
 | `--secret NAME=SOURCE` | Add a secret from a host file (`NAME=/path`) or a host command (`NAME=cmd:ARGS`); the command's stdout becomes the secret value (a single trailing newline is stripped). Read-only bind-mounted at `/run/secrets/<name>` (repeat for multiple) |
@@ -506,7 +508,7 @@ CLI equivalents:
 - `--ro-overlay DEST` → `type: ro-overlay`
 - `--tmp-overlay DEST` → `type: tmp-overlay`
 - `--overlay-src SRC` → an entry in `overlay-src` of the next overlay mount
-- `--oci-image REF` → `type: oci` with `image: REF` (the OCI reference: `docker://`, `oci:`, or `file:`). An OCI image becomes the sandbox root with a writable overlay on top; it is a single value (there is only one root). Set `platform`/`persist`/`reset` in the config file; override the pull policy with `--pull`. A `--oci-image` on the command line wins over any "/" mount in the config file.
+- `--oci-image REF` → `type: oci` with `image: REF` (the OCI reference: `docker://`, `oci:`, or `file:`). An OCI image becomes the sandbox root with a writable overlay on top; it is a single value (there is only one root). Set `platform`/`persist`/`reset` in the config file; override the pull policy with `--pull`. A `--oci-image` on the command line wins over any "/" mount in the config file. (Manage the image store itself — pull/list/rm — with the `image` subcommand, see [Image management](#image-management).)
 
 Overlay mounts require a bubblewrap with overlay support (≥ 0.4.0) and, for
 multi-layer unions, a Linux kernel ≥ 4.0. Layer order: `overlay-src` entries
@@ -514,6 +516,46 @@ are listed bottom to top (later entries shadow earlier ones); for `overlay`
 mounts the `source` (RWSRC) layer sits above all of them and receives all
 writes. The `workdir` of an `overlay` mount must be a directory on the same
 filesystem as `source`; it is created when missing and reused across runs.
+
+### Image management
+
+The three commands below manage the **local OCI image store** — the same cache
+that `run --oci-image` materializes from and reads into. Pulling an image up
+front (or under a friendly name) keeps `run` fast and deterministic; `list`
+inspects what is cached; `rm` discards a stale image. They operate on the shared
+global cache (`$XDG_CACHE_HOME/agent-nook/oci/`), independent of any config file.
+
+```bash
+# Pull an image into the local store (default policy: newer — pulls only when
+# the manifest digest changed, or when the image is not yet cached).
+agent-nook image pull docker://alpine:3.19
+
+# Pull under a friendly folder name (else the name is inferred from the URI,
+# e.g. docker://alpine:3.19 -> alpine_3_19), then reuse it by that name.
+agent-nook image pull docker://ghcr.io/foo/agent:latest --name myagent
+agent-nook run --oci-image myagent python3 agent.py   # reuses the pulled image
+
+# Pull policies (--policy, default: newer):
+#   never  — never contact the network; use the cached image, error if uncached.
+#   newer  — (default) pull only when the digest changed or the image is uncached.
+#   always — always re-pull (ignore the cached digest).
+agent-nook image pull --policy always docker://alpine:3.19
+
+# List every cached image (name, stored reference, digest, platform, updated).
+agent-nook image list
+
+# Remove an image by name (folder) or by stored reference.
+agent-nook image rm myagent
+agent-nook image rm docker://alpine:3.19
+```
+
+`image pull` accepts any skopeo transport (`docker://`, `oci:`, `file:`), and
+records the original reference so an image can be identified by name *or* by
+reference. `image rm` resolves the name first, then the reference. The image is
+fetched and merged by **skopeo** (a system binary, like bubblewrap — install it
+to use OCI images); the merged rootfs is cached under
+`$XDG_CACHE_HOME/agent-nook/oci/<ref>/` (default `~/.cache/agent-nook/oci/<ref>/`),
+where the persistent overlay (`upper`/`work`) also lives.
 
 ### Optional mount flags
 
@@ -785,7 +827,7 @@ Bubblewrap is the same technology behind Flatpak. It's a single binary that appl
 
 - Python 3.12 or newer
 - bubblewrap (install via `dnf install bubblewrap`, `apt install bubblewrap`, `pip install bubblewrap-bin` or download from the [bubblewrap github releases](https://github.com/containers/bubblewrap/releases))
-- **skopeo** (install via `dnf install skopeo`, `apt install skopeo`, or `pip install skopeo-bin`) — only required if you use OCI images (`oci` mounts / `--oci-image`); it fetches and merges the image into the cache. Python's `zstandard` library is required for zstd-compressed OCI layers.
+- **skopeo** (install via `dnf install skopeo`, `apt install skopeo`, or `pip install skopeo-bin`) — only required if you use OCI images (`oci` mounts / `--oci-image`, or `agent-nook image pull`); it fetches and merges the image into the cache. Python's `zstandard` library is required for zstd-compressed OCI layers.
 
 ### Setting up development
 

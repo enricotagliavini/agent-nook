@@ -26,6 +26,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import uuid
 from pathlib import Path
 
 import pytest
@@ -668,3 +669,311 @@ def test_ensure_cleanup_handlers_registers_once_and_toggles_flag(tmp_path, monke
     (staging2 / "layout").mkdir(parents=True)
     oci._register_staging(staging2)
     assert called["atexit"] == 1
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# _sanitize_name / _sanitize_ref
+# ───────────────────────────────────────────────────────────────────────────────
+def test_sanitize_ref_delegates_to_sanitize_name():
+    """_sanitize_ref strips the transport prefix, then delegates to _sanitize_name."""
+    # Same body minus the prefix strip: docker:// is removed, then identical.
+    assert oci._sanitize_ref("docker://ubuntu:24.04") == oci._sanitize_name("ubuntu:24.04")
+    # _sanitize_name does NOT strip a transport prefix (it operates on a raw name).
+    assert oci._sanitize_name("docker://x") == "docker_x"
+
+
+def test_sanitize_name_is_filesystem_safe():
+    """_sanitize_name rejects path escapes and normalizes separators."""
+    assert oci._sanitize_name("my-image") == "my-image"
+    assert oci._sanitize_name("../evil") == "evil"
+    assert oci._sanitize_name("a/b/c") == "a_b_c"
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# _resolve_image_target
+# ───────────────────────────────────────────────────────────────────────────────
+def test_resolve_image_target_uri_case(tmp_path):
+    """A non-folder target is treated as a URI (sanitized folder, no platform)."""
+    reference, image_dir, platform = oci._resolve_image_target(tmp_path, "ubuntu:24.04")
+    assert reference == "ubuntu:24.04"
+    assert image_dir == tmp_path / "oci" / "ubuntu_24_04"
+    assert platform is None
+
+
+def test_resolve_image_target_named_reuse(tmp_path):
+    """An existing folder returns the stored reference, folder, and platform."""
+    folder = tmp_path / "oci" / "myagent"
+    folder.mkdir(parents=True)
+    oci._write_meta(folder, "ghcr.io/foo/agent:latest", "sha256:abc", "linux/amd64")
+
+    reference, image_dir, platform = oci._resolve_image_target(tmp_path, "myagent")
+
+    assert reference == "ghcr.io/foo/agent:latest"  # stored URI, not the folder name
+    assert image_dir == folder
+    assert platform == "linux/amd64"
+
+
+def test_resolve_image_target_folder_without_meta_falls_back_to_target(tmp_path):
+    """A folder with no usable meta falls back to the target as the reference."""
+    folder = tmp_path / "oci" / "orphan"
+    folder.mkdir(parents=True)
+
+    reference, image_dir, platform = oci._resolve_image_target(tmp_path, "orphan")
+
+    assert reference == "orphan"
+    assert image_dir == folder
+    assert platform is None
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# pull_image
+# ───────────────────────────────────────────────────────────────────────────────
+def _publishing_pull_factory(tmp_path):
+    """Return a `_pull_and_extract` stand-in that publishes a fake rootfs.
+
+    Mirrors the real pull's publish step so meta.json (and thus
+    ``PullResult.digest``) reflects the pulled digest instead of the stale or
+    absent cached one.
+    """
+
+    def _pull(image_dir2, reference, digest, platform):
+        rootfs = tmp_path / "_staging_rootfs" / uuid.uuid4().hex
+        rootfs.mkdir(parents=True)
+        (rootfs / "pulled.txt").write_bytes(b"data")
+        oci._publish(image_dir2, rootfs, reference, digest, platform)
+
+    return _pull
+
+
+def test_pull_image_newer_up_to_date_no_pull(tmp_path, monkeypatch):
+    """pull=newer with an unchanged digest reuses the cache (no pull/extract)."""
+    image_dir = tmp_path / "oci" / "ubuntu_24_04"
+    (image_dir / "lower").mkdir(parents=True)
+    oci._write_meta(image_dir, "ubuntu:24.04", "sha256:same", None)
+    monkeypatch.setattr(oci.subprocess, "run", _fake_run(stdout="sha256:same\n"))
+    monkeypatch.setattr(oci, "_pull_and_extract", _blocking_run_as_pull)
+
+    result = oci.pull_image("ubuntu:24.04", cache_dir=str(tmp_path), policy="newer")
+
+    assert result.action == "up-to-date"
+    assert result.reference == "ubuntu:24.04"
+    assert result.digest == "sha256:same"
+    assert Path(result.image_dir) == image_dir
+
+
+def test_pull_image_newer_pulls_when_digest_changed(tmp_path, monkeypatch):
+    """pull=newer re-pulls when the digest differs, recording the new digest."""
+    image_dir = tmp_path / "oci" / "ubuntu_24_04"
+    (image_dir / "lower").mkdir(parents=True)
+    oci._write_meta(image_dir, "ubuntu:24.04", "sha256:old", None)
+    monkeypatch.setattr(oci.subprocess, "run", _fake_run(stdout="sha256:new\n"))
+    monkeypatch.setattr(oci, "_pull_and_extract", _publishing_pull_factory(tmp_path))
+
+    result = oci.pull_image("ubuntu:24.04", cache_dir=str(tmp_path), policy="newer")
+
+    assert result.action == "pulled"
+    assert result.digest == "sha256:new"
+    assert oci._read_meta(image_dir)["manifest_digest"] == "sha256:new"
+
+
+def test_pull_image_newer_uncached_pulls(tmp_path, monkeypatch):
+    """pull=newer on an uncached image pulls."""
+    monkeypatch.setattr(oci.subprocess, "run", _fake_run(stdout="sha256:new\n"))
+    monkeypatch.setattr(oci, "_pull_and_extract", _publishing_pull_factory(tmp_path))
+
+    result = oci.pull_image("ubuntu:24.04", cache_dir=str(tmp_path), policy="newer")
+
+    assert result.action == "pulled"
+    assert result.digest == "sha256:new"
+
+
+def test_pull_image_always_pulls_even_when_current(tmp_path, monkeypatch):
+    """pull=always re-pulls even when the cached digest already matches."""
+    image_dir = tmp_path / "oci" / "ubuntu_24_04"
+    (image_dir / "lower").mkdir(parents=True)
+    oci._write_meta(image_dir, "ubuntu:24.04", "sha256:same", None)
+    monkeypatch.setattr(oci.subprocess, "run", _fake_run(stdout="sha256:same\n"))
+    monkeypatch.setattr(oci, "_pull_and_extract", _publishing_pull_factory(tmp_path))
+
+    result = oci.pull_image("ubuntu:24.04", cache_dir=str(tmp_path), policy="always")
+
+    assert result.action == "pulled"
+    assert result.digest == "sha256:same"  # re-published the same digest
+
+
+def test_pull_image_never_cached_up_to_date(tmp_path, monkeypatch):
+    """pull=never on a cached image reuses it without any network contact."""
+    image_dir = tmp_path / "oci" / "ubuntu_24_04"
+    (image_dir / "lower").mkdir(parents=True)
+    oci._write_meta(image_dir, "ubuntu:24.04", "sha256:cached", None)
+    monkeypatch.setattr(oci.subprocess, "run", _blocking_run)
+    monkeypatch.setattr(oci, "_pull_and_extract", _blocking_run_as_pull)
+
+    result = oci.pull_image("ubuntu:24.04", cache_dir=str(tmp_path), policy="never")
+
+    assert result.action == "up-to-date"
+
+
+def test_pull_image_never_uncached_errors(tmp_path, monkeypatch):
+    """pull=never on an uncached image errors (no network is attempted)."""
+    monkeypatch.setattr(oci.subprocess, "run", _blocking_run)
+    with pytest.raises(oci.OCIError, match="not cached"):
+        oci.pull_image("ubuntu:24.04", cache_dir=str(tmp_path), policy="never")
+
+
+@pytest.mark.parametrize("policy", ["newer", "always"])
+def test_pull_image_offline_cached_reuses(tmp_path, monkeypatch, policy):
+    """pull=newer/always with no network reuse the cache (with a warning)."""
+    image_dir = tmp_path / "oci" / "ubuntu_24_04"
+    (image_dir / "lower").mkdir(parents=True)
+    oci._write_meta(image_dir, "ubuntu:24.04", "sha256:cached", None)
+    monkeypatch.setattr(oci.subprocess, "run", _fake_run(returncode=1, stderr="offline"))
+    monkeypatch.setattr(oci, "_pull_and_extract", _blocking_run_as_pull)
+
+    result = oci.pull_image("ubuntu:24.04", cache_dir=str(tmp_path), policy=policy)
+
+    assert result.action == "up-to-date"
+
+
+def test_pull_image_offline_uncached_errors(tmp_path, monkeypatch):
+    """pull=always with no network and no cache errors clearly."""
+    monkeypatch.setattr(oci.subprocess, "run", _fake_run(returncode=1, stderr="offline"))
+    with pytest.raises(oci.OCIError, match="not cached"):
+        oci.pull_image("ubuntu:24.04", cache_dir=str(tmp_path), policy="always")
+
+
+def test_pull_image_invalid_policy_errors(tmp_path):
+    """An invalid pull policy raises OCIError before any work is done."""
+    with pytest.raises(oci.OCIError, match="invalid pull policy"):
+        oci.pull_image("ubuntu:24.04", cache_dir=str(tmp_path), policy="sometimes")
+
+
+def test_pull_image_name_uses_that_folder_and_stores_reference(tmp_path, monkeypatch):
+    """--name uses the given folder and records the original reference in meta."""
+    monkeypatch.setattr(oci.subprocess, "run", _fake_run(stdout="sha256:new\n"))
+    monkeypatch.setattr(oci, "_pull_and_extract", _publishing_pull_factory(tmp_path))
+
+    result = oci.pull_image("docker://alpine:3.19", name="myagent", cache_dir=str(tmp_path), policy="newer")
+
+    assert Path(result.image_dir) == tmp_path / "oci" / "myagent"
+    # meta.reference stores the original URI, not the folder name.
+    assert oci._read_meta(tmp_path / "oci" / "myagent")["reference"] == "docker://alpine:3.19"
+
+
+def test_pull_image_records_reference(tmp_path, monkeypatch):
+    """A pull records meta.reference == the pulled reference."""
+    monkeypatch.setattr(oci.subprocess, "run", _fake_run(stdout="sha256:new\n"))
+    monkeypatch.setattr(oci, "_pull_and_extract", _publishing_pull_factory(tmp_path))
+
+    oci.pull_image("ubuntu:24.04", cache_dir=str(tmp_path), policy="newer")
+
+    assert oci._read_meta(tmp_path / "oci" / "ubuntu_24_04")["reference"] == "ubuntu:24.04"
+
+
+def _blocking_run_as_pull(*args, **kwargs):
+    """A `_pull_and_extract` stand-in that fails if called (asserts no pull)."""
+    raise AssertionError("pull+extract must not be called here")
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# list_images
+# ───────────────────────────────────────────────────────────────────────────────
+def test_list_images_missing_cache_is_empty(tmp_path):
+    """A missing cache yields no records."""
+    assert oci.list_images(cache_dir=str(tmp_path)) == []
+
+
+def test_list_images_sorted_with_meta(tmp_path):
+    """list_images returns records sorted by name with the meta fields."""
+    (tmp_path / "oci" / "zeta").mkdir(parents=True)
+    oci._write_meta(tmp_path / "oci" / "zeta", "docker://z:1", "sha256:z", "linux/amd64")
+    (tmp_path / "oci" / "alpha").mkdir(parents=True)
+    oci._write_meta(tmp_path / "oci" / "alpha", "docker://a:1", "sha256:a", "linux/arm64")
+
+    records = oci.list_images(cache_dir=str(tmp_path))
+
+    assert [record.name for record in records] == ["alpha", "zeta"]  # sorted by name
+    alpha = records[0]
+    assert (alpha.reference, alpha.digest, alpha.platform) == ("docker://a:1", "sha256:a", "linux/arm64")
+
+
+def test_list_images_orphan_folder_reference_none(tmp_path):
+    """An orphan folder (no meta) is listed with reference=None."""
+    (tmp_path / "oci" / "orphan").mkdir(parents=True)  # no meta.json
+
+    records = oci.list_images(cache_dir=str(tmp_path))
+
+    assert len(records) == 1
+    assert records[0].name == "orphan"
+    assert records[0].reference is None
+    assert records[0].digest is None
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# remove_image
+# ───────────────────────────────────────────────────────────────────────────────
+def test_remove_image_by_exact_folder(tmp_path):
+    """rm removes by exact folder name."""
+    folder = tmp_path / "oci" / "myagent"
+    folder.mkdir(parents=True)
+
+    assert oci.remove_image("myagent", cache_dir=str(tmp_path)) == folder
+    assert not folder.exists()
+
+
+def test_remove_image_absent_returns_none(tmp_path):
+    """rm returns None when no image matches."""
+    assert oci.remove_image("nope", cache_dir=str(tmp_path)) is None
+
+
+def test_remove_image_by_reference(tmp_path):
+    """rm removes by stored reference (meta.reference)."""
+    folder = tmp_path / "oci" / "ghcr_io_foo_agent_latest"
+    folder.mkdir(parents=True)
+    oci._write_meta(folder, "ghcr.io/foo/agent:latest", "sha256:x", None)
+
+    assert oci.remove_image("ghcr.io/foo/agent:latest", cache_dir=str(tmp_path)) == folder
+    assert not folder.exists()
+
+
+def test_remove_image_by_sanitized_reference(tmp_path):
+    """rm removes by sanitized reference (handles transport prefix differences)."""
+    folder = tmp_path / "oci" / "alpine_3_19"
+    folder.mkdir(parents=True)
+    oci._write_meta(folder, "docker://alpine:3.19", "sha256:x", None)
+
+    assert oci.remove_image("alpine:3.19", cache_dir=str(tmp_path)) == folder
+    assert not folder.exists()
+
+
+def test_remove_image_folder_wins_over_reference(tmp_path):
+    """A folder-name match is resolved before a sanitized-reference match.
+
+    Folder A (name ``foo``) matches the arg exactly; folder B's stored reference
+    (``oci:foo``) sanitizes to ``foo`` too. The folder-name match (A) must win.
+    """
+    folder_a = tmp_path / "oci" / "foo"
+    folder_a.mkdir(parents=True)
+    oci._write_meta(folder_a, "docker://a:1", "sha256:a", None)
+    folder_b = tmp_path / "oci" / "bar"
+    folder_b.mkdir(parents=True)
+    oci._write_meta(folder_b, "oci:foo", "sha256:b", None)
+
+    removed = oci.remove_image("foo", cache_dir=str(tmp_path))
+
+    assert removed == folder_a
+    assert not folder_a.exists()
+    assert folder_b.exists()  # the sanitized-reference match did not fire
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# DRY guard: pull_image and materialize share _materialize_core
+# ───────────────────────────────────────────────────────────────────────────────
+def test_pull_image_and_materialize_share_core(tmp_path, monkeypatch):
+    """Both pull_image() and materialize() delegate to _materialize_core (guards the DRY refactor)."""
+    calls = []
+    monkeypatch.setattr(oci, "_materialize_core", lambda *a, **k: (calls.append(1), False)[1])
+    oci.pull_image("ubuntu:24.04", cache_dir=str(tmp_path), policy="never")
+    oci.materialize(_oci_mount("ubuntu:24.04", pull="never"), cache_dir=str(tmp_path))
+
+    assert len(calls) == 2
