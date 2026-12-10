@@ -205,6 +205,10 @@ class Mount:
     pull: str | None = field(default=None, repr=False)
     persist: bool = True
     reset: bool = False
+    # Computed at bwrap-build time (not settable in config): the minimal PATH
+    # matching this mount's materialized image layout, used by the builder when
+    # this oci mount is the sandbox root. None for non-oci mounts or before build.
+    resolved_env_path: str | None = field(default=None, repr=False)
 
     def build(self) -> list[str]:
         """Build the bwrap arguments for this mount.
@@ -461,8 +465,11 @@ class Mount:
         # not want pulled in at config.py module load. Placed after validation
         # so a malformed oci mount raises a clear ValueError before touching it.
         from agent_nook.sandbox.oci import materialize
+        from agent_nook.sandbox.oci import resolve_root_path
 
         lower, upper, work = materialize(self, reset=self.reset)
+        # Record the image's own PATH layout for the builder (root is this image).
+        self.resolved_env_path = resolve_root_path(lower)
         args: list[str] = ["--overlay-src", lower]
         if self.persist:
             args.extend(["--overlay", upper, work, target])

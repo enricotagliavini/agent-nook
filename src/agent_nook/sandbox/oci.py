@@ -702,6 +702,48 @@ def materialize(
     return str(image_dir / "lower"), str(image_dir / "upper"), str(image_dir / "work")
 
 
+def _container_realpath(root: Path, rel: str) -> str:
+    """Resolve ``root/rel`` using the image's own view of symlinks.
+
+    A symlink target is interpreted relative to the image root: an absolute
+    target like ``/usr/bin`` means the image's ``/usr/bin``, not the host's.
+    So ``/bin`` -> ``/usr/bin`` and ``/usr/bin`` collapse to the same path.
+    """
+    current = root / rel
+    seen: set[str] = set()
+    while current.is_symlink():
+        target = os.readlink(str(current))
+        current = (root / target.lstrip("/")) if os.path.isabs(target) else (root / target)
+        key = str(current)
+        if key in seen:
+            break
+        seen.add(key)
+    return str(current)
+
+
+def resolve_root_path(root: str | Path) -> str:
+    """Return a minimal PATH matching a materialized image's own layout.
+
+    Includes the conventional system bin directories that exist under ``root``,
+    in precedence order, deduping locations that resolve to the same directory
+    (e.g. an ``usrmerge`` image where ``/bin`` is a symlink to ``/usr/bin``, or a
+    directory that is missing entirely). This mirrors container runtimes, which
+    set PATH from the image rather than inheriting it from the host.
+    """
+    candidates = ("usr/local/sbin", "usr/local/bin", "usr/sbin", "usr/bin", "sbin", "bin")
+    seen: set[str] = set()
+    included: list[str] = []
+    for rel in candidates:
+        if not (Path(root) / rel).is_dir():
+            continue
+        real = _container_realpath(Path(root), rel)
+        if real in seen:
+            continue
+        seen.add(real)
+        included.append("/" + rel)
+    return ":".join(included)
+
+
 def _materialize_core(
     reference: str,
     image_dir: Path,

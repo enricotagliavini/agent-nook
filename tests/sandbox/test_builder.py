@@ -1,5 +1,6 @@
 """Tests for the bwrap sandbox builder."""
 
+import os
 import sys
 
 
@@ -586,3 +587,65 @@ def test_builder_env_vars_path_wins_over_clear(monkeypatch):
     )
     cmd = BwrapBuilder(config).build(["echo", "hi"])
     assert _path_setenv_value(cmd) == "/from-config"
+
+
+def _make_oci_mount_with_layout(monkeypatch, tmp_path, layout: dict[str, str]) -> Mount:
+    """An ``oci`` mount whose materialized image has the given bin-dir layout.
+
+    ``materialize`` is stubbed to publish ``tmp_path/lower`` with the requested
+    layout, so no network or real image is involved; ``resolve_root_path`` then
+    computes the image PATH from that layout exactly as in production.
+    """
+    import agent_nook.sandbox.oci as oci_mod
+
+    lower = tmp_path / "lower"
+    for rel, kind in layout.items():
+        if kind == "dir":
+            (lower / rel).mkdir(parents=True, exist_ok=True)
+        elif kind == "link":
+            (lower / "usr/bin").mkdir(parents=True, exist_ok=True)
+            os.symlink("/usr/bin", str(lower / rel))
+    monkeypatch.setattr(
+        oci_mod,
+        "materialize",
+        lambda mount, reset=None: (str(lower), str(lower / "u"), str(lower / "w")),
+    )
+    return Mount(type="oci", image="docker://alpine:3.19")
+
+
+def test_builder_oci_root_sets_image_path(monkeypatch, tmp_path):
+    """An OCI root sets a minimal PATH matching the image layout (no host inherit)."""
+    monkeypatch.delenv("PATH", raising=False)
+    mount = _make_oci_mount_with_layout(monkeypatch, tmp_path, {"bin": "dir", "usr/bin": "dir"})
+    cmd = BwrapBuilder(SandboxConfig(name="t", mounts=[mount])).build(["sh", "-c", "echo hi"])
+    assert _path_setenv_value(cmd) == "/usr/bin:/bin"
+
+
+def test_builder_oci_root_dedups_usrmerge(monkeypatch, tmp_path):
+    """A usrmerge image (``/bin`` -> ``/usr/bin``) yields a deduped PATH."""
+    monkeypatch.delenv("PATH", raising=False)
+    mount = _make_oci_mount_with_layout(monkeypatch, tmp_path, {"usr/bin": "dir", "bin": "link"})
+    cmd = BwrapBuilder(SandboxConfig(name="t", mounts=[mount])).build(["sh", "-c", "echo hi"])
+    assert _path_setenv_value(cmd) == "/usr/bin"
+
+
+def test_builder_oci_root_respects_env_vars_path(monkeypatch, tmp_path):
+    """An explicit env_vars PATH wins over the image default, even for OCI roots."""
+    monkeypatch.delenv("PATH", raising=False)
+    mount = _make_oci_mount_with_layout(monkeypatch, tmp_path, {"bin": "dir", "usr/bin": "dir"})
+    config = SandboxConfig(name="t", mounts=[mount], env_vars={"PATH": "/from-config"})
+    cmd = BwrapBuilder(config).build(["sh", "-c", "echo hi"])
+    assert _path_setenv_value(cmd) == "/from-config"
+
+
+def test_builder_oci_root_path_survives_clearenv(monkeypatch, tmp_path):
+    """The image PATH is emitted after --clearenv, so it survives an env clear."""
+    monkeypatch.delenv("PATH", raising=False)
+    mount = _make_oci_mount_with_layout(monkeypatch, tmp_path, {"bin": "dir", "usr/bin": "dir"})
+    config = SandboxConfig(name="t", mounts=[mount], unset_vars="ALL")
+    cmd = BwrapBuilder(config).build(["sh", "-c", "echo hi"])
+    assert "--clearenv" in cmd
+    assert _path_setenv_value(cmd) == "/usr/bin:/bin"
+    # The image PATH must be set *after* --clearenv on the command line.
+    after = cmd.index("--clearenv")
+    assert any(cmd[i + 1] == "PATH" for i in range(after, len(cmd) - 1))

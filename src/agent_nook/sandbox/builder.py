@@ -159,6 +159,19 @@ def build_mounts_order(config: SandboxConfig) -> list[list[str]]:
 _DEFAULT_SANDBOX_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 
+def _oci_root_path(mounts) -> str | None:
+    """The image-appropriate PATH for an ``oci`` root mount, or None.
+
+    Reads ``resolved_env_path`` (computed by the builder during mount ordering
+    from the materialized image layout). Only the OCI image itself is inspected,
+    never the surrounding mount chain.
+    """
+    for mount in mounts:
+        if getattr(mount, "type", None) == "oci" and mount.resolved_env_path:
+            return mount.resolved_env_path
+    return None
+
+
 @dataclass
 class BwrapBuilder:
     """Builds complete bwrap command lines from SandboxConfig.
@@ -299,14 +312,25 @@ class BwrapBuilder:
         for key, value in self._config.env_vars.items():
             args.extend(["--setenv", key, str(value)])
 
-        # Ensure a PATH exists so bwrap can resolve bare command names. Only
-        # inject a minimal default when the final environment would have none
-        # (cleared via --unset-env ALL, unset via --unsetenv PATH, or never
-        # inherited from the host); a PATH already present is left untouched.
-        unset_parts = self._config.unset_vars.split() if self._config.unset_vars else []
-        path_cleared = any(part.upper() == "ALL" for part in unset_parts) or any(part.upper() == "PATH" for part in unset_parts)
-        if "PATH" not in self._config.env_vars and (path_cleared or "PATH" not in os.environ):
-            args.extend(["--setenv", "PATH", _DEFAULT_SANDBOX_PATH])
+        # Ensure a PATH exists so bwrap can resolve bare command names. Emitted
+        # after --clearenv/--unsetenv so it survives an explicit env clear. An
+        # explicit PATH via env_vars always wins (set above). An OCI image root
+        # uses conventional container semantics: a minimal PATH matching the
+        # image's own layout (see resolve_root_path), so bare command names
+        # resolve inside the image without inheriting the host PATH. A host
+        # filesystem root keeps the inherited PATH, injecting a default only
+        # when none exists.
+        if "PATH" not in self._config.env_vars:
+            oci_path = _oci_root_path(self._config.mounts)
+            if oci_path is not None:
+                args.extend(["--setenv", "PATH", oci_path])
+            else:
+                unset_parts = self._config.unset_vars.split() if self._config.unset_vars else []
+                path_cleared = any(part.upper() == "ALL" for part in unset_parts) or any(
+                    part.upper() == "PATH" for part in unset_parts
+                )
+                if path_cleared or "PATH" not in os.environ:
+                    args.extend(["--setenv", "PATH", _DEFAULT_SANDBOX_PATH])
 
         # Runtime socket mounts: bind each generated host socket into /run and
         # point STDIO_SOCKET_PATH (or its numbered form) at that path.

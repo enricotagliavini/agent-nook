@@ -492,6 +492,13 @@ mounts:
 # rootfs is cached under `$XDG_CACHE_HOME/agent-nook/oci/<ref>/`
 # (default `~/.cache/agent-nook/oci/<ref>/`). The persistent overlay
 # upper/work dirs also live there and are managed by agent-nook.
+#
+# PATH inside an OCI-rooted sandbox follows conventional container semantics:
+# agent-nook sets a minimal PATH matching the image's own layout (only the bin
+# dirs the image actually contains, e.g. `/usr/bin` for a minimal image,
+# `/usr/sbin:/usr/bin` for a usrmerge image where `/bin` -> `/usr/bin`), rather
+# than inheriting the host PATH. This is computed from the materialized image
+# itself, so an explicit `PATH` via `--env PATH=...` (or `env_vars`) still wins.
 ```
 
 CLI equivalents:
