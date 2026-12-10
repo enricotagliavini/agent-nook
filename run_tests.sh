@@ -28,4 +28,4 @@ python3 -m pytest tests/ -q -m "not integration" -n auto
 # writable dirs (tmp_path) and its XDG_RUNTIME_DIR are independent, and the
 # wheel + pipx env are built and installed exactly once (lock-guarded) in
 # $AGENT_NOOK_SHARED_BUILD, then shared read-only. Parallelize them too.
-python3 -m pytest tests/integration tests/config/test_orchestration.py -q -m integration -n auto
+python3 -m pytest tests/integration -q -m integration -n auto
