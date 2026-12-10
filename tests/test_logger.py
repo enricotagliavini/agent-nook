@@ -3,13 +3,9 @@
 import logging
 import os
 import re
-import sys
 from pathlib import Path
 
 import pytest
-
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from agent_nook.utils.logger import SandboxFormatter
 from agent_nook.utils.logger import get_log_directory

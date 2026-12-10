@@ -6,12 +6,6 @@ captured stdout so the rendered table can be asserted on.
 """
 
 import logging
-import os
-import sys
-
-import pytest
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from agent_nook.__main__ import _cmd_image_list
 from agent_nook.sandbox.oci import ImageRecord

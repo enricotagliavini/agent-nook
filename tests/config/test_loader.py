@@ -2,12 +2,8 @@
 
 import argparse
 import os
-import sys
 
 import pytest
-
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from agent_nook.config.config import SandboxConfig
 from agent_nook.config.loader import ConfigLoader

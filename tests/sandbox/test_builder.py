@@ -1,10 +1,6 @@
 """Tests for the bwrap sandbox builder."""
 
 import os
-import sys
-
-
-sys.path.insert(0, "src")
 
 from agent_nook.config.config import CapabilitySet
 from agent_nook.config.config import Mount

@@ -7,13 +7,9 @@ appending, and BwrapSandbox.run() execution end-to-end.
 
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
-
-
-sys.path.insert(0, "src")
 
 from agent_nook.config.config import Mount
 from agent_nook.config.loader import ConfigLoader

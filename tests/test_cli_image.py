@@ -5,12 +5,7 @@ so they verify the argument surface without needing bwrap / skopeo or the
 installed binary.
 """
 
-import os
-import sys
-
 import pytest
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from agent_nook.__main__ import _build_parser
 

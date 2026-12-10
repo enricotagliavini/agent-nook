@@ -24,16 +24,12 @@ import json
 import os
 import signal
 import subprocess
-import sys
 import tarfile
 import uuid
 from pathlib import Path
 
 import pytest
 import zstandard
-
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from agent_nook.config.config import Mount
 from agent_nook.sandbox import oci

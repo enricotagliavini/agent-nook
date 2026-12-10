@@ -7,13 +7,7 @@ validation runs before the import, these tests are stable across the phases
 that build up the oci feature (they do not depend on ``oci.py`` existing).
 """
 
-import os
-import sys
-
 import pytest
-
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from agent_nook.config.config import Mount
 

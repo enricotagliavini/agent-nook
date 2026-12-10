@@ -1,12 +1,6 @@
 """Tests for SandboxConfig and Mount dataclasses."""
 
-import os
-import sys
-
 import pytest
-
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from agent_nook.config.config import CapabilitySet
 from agent_nook.config.config import ConfigValidationError
