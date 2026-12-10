@@ -11,7 +11,6 @@ from pathlib import Path
 
 import pytest
 
-from agent_nook.config.config import Mount
 from agent_nook.config.loader import ConfigLoader
 from agent_nook.sandbox import BwrapSandbox
 from agent_nook.sandbox import oci
