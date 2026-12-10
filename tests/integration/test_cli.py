@@ -12,6 +12,7 @@ executes successfully and produces the expected output.
 import os
 import re
 import shutil
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -1005,9 +1006,15 @@ def test_overlay_mounts(test_sandbox_run, xdg_config_dir, tmp_path) -> None:
     dest_cli = tmp_path / "dest-cli"
     upper2.mkdir()
 
-    config_path = xdg_config_dir / "test_overlay.yaml"
-    config_path.write_text(
-        f"""name: test-overlay
+    # The overlay mounts (created by the `run` calls below) leave a kernel
+    # overlayfs workdir whose internal ``work`` subdir has mode 000. Wrap the
+    # runs in a guaranteed-cleanup scope so those dirs are removed even if an
+    # assertion fails or the run is interrupted; otherwise the next pytest run
+    # warns "(rm_rf) error removing ... Directory not empty".
+    with _remove_overlay_workdirs(workdir, workdir2):
+        config_path = xdg_config_dir / "test_overlay.yaml"
+        config_path.write_text(
+            f"""name: test-overlay
 mounts:
   - source: /
     target: /
@@ -1033,65 +1040,75 @@ mounts:
     overlay-src:
       - {l1}
 """,
-        encoding="utf-8",
-    )
+            encoding="utf-8",
+        )
 
-    script = (
-        f"cat {dest}/f.txt"
-        f" && cat {dest}/only-l1.txt"
-        f" && echo written > {dest}/new.txt"
-        f" && cat {dest_ro}/f.txt"
-        f" && (echo x > {dest_ro}/w.txt) && echo RO-BROKEN || echo ro-denied"
-        f" && cat {dest_tmp}/only-l1.txt"
-        f" && echo tmp > {dest_tmp}/t.txt && cat {dest_tmp}/t.txt"
-    )
-    result = test_sandbox_run("run", "--config", str(config_path), "sh", "-c", script)
-    assert result.returncode == 0, (
-        f"Overlay run failed with return code {result.returncode}:\n  stdout: {result.stdout!r}\n  stderr: {result.stderr!r}"
-    )
-    lines = _command_output(result)
-    assert lines[0] == "mid", f"layer precedence wrong (last src should win): {lines!r}"
-    assert "ro-denied" in lines, f"ro-overlay accepted a write: {lines!r}"
-    assert "RO-BROKEN" not in lines
-    assert lines[-1] == "tmp"
-    # The writable-overlay write persisted to the RWSRC on the host
-    assert (upper / "new.txt").read_text() == "written\n"
+        script = (
+            f"cat {dest}/f.txt"
+            f" && cat {dest}/only-l1.txt"
+            f" && echo written > {dest}/new.txt"
+            f" && cat {dest_ro}/f.txt"
+            f" && (echo x > {dest_ro}/w.txt) && echo RO-BROKEN || echo ro-denied"
+            f" && cat {dest_tmp}/only-l1.txt"
+            f" && echo tmp > {dest_tmp}/t.txt && cat {dest_tmp}/t.txt"
+        )
+        result = test_sandbox_run("run", "--config", str(config_path), "sh", "-c", script)
+        assert result.returncode == 0, (
+            f"Overlay run failed with return code {result.returncode}:\n  stdout: {result.stdout!r}\n  stderr: {result.stderr!r}"
+        )
+        lines = _command_output(result)
+        assert lines[0] == "mid", f"layer precedence wrong (last src should win): {lines!r}"
+        assert "ro-denied" in lines, f"ro-overlay accepted a write: {lines!r}"
+        assert "RO-BROKEN" not in lines
+        assert lines[-1] == "tmp"
+        # The writable-overlay write persisted to the RWSRC on the host
+        assert (upper / "new.txt").read_text() == "written\n"
 
-    # Second run: the workdir now holds the kernel's leftover state; it must
-    # still work (no emptiness enforcement).
-    result2 = test_sandbox_run("run", "--config", str(config_path), "sh", "-c", f"cat {dest}/new.txt")
-    assert result2.returncode == 0, f"Workdir reuse run failed:\n  stdout: {result2.stdout!r}\n  stderr: {result2.stderr!r}"
-    assert _command_output(result2) == ["written"]
+        # Second run: the workdir now holds the kernel's leftover state; it must
+        # still work (no emptiness enforcement).
+        result2 = test_sandbox_run("run", "--config", str(config_path), "sh", "-c", f"cat {dest}/new.txt")
+        assert result2.returncode == 0, f"Workdir reuse run failed:\n  stdout: {result2.stdout!r}\n  stderr: {result2.stderr!r}"
+        assert _command_output(result2) == ["written"]
 
-    # tmp-overlay writes are not persisted anywhere on the host
-    assert not list(tmp_path.rglob("t.txt"))
+        # tmp-overlay writes are not persisted anywhere on the host
+        assert not list(tmp_path.rglob("t.txt"))
 
-    # CLI flag forms: --overlay-src … --overlay SRC:WORKDIR:DEST
-    result3 = test_sandbox_run(
-        "run",
-        "--config",
-        str(config_path),
-        "--overlay-src",
-        str(l1),
-        "--overlay-src",
-        str(l2),
-        "--overlay",
-        f"{upper2}:{workdir2}:{dest_cli}",
-        "sh",
-        "-c",
-        f"cat {dest_cli}/f.txt",
-    )
-    assert result3.returncode == 0, f"CLI overlay run failed:\n  stdout: {result3.stdout!r}\n  stderr: {result3.stderr!r}"
-    assert _command_output(result3) == ["mid"]
+        # CLI flag forms: --overlay-src … --overlay SRC:WORKDIR:DEST
+        result3 = test_sandbox_run(
+            "run",
+            "--config",
+            str(config_path),
+            "--overlay-src",
+            str(l1),
+            "--overlay-src",
+            str(l2),
+            "--overlay",
+            f"{upper2}:{workdir2}:{dest_cli}",
+            "sh",
+            "-c",
+            f"cat {dest_cli}/f.txt",
+        )
+        assert result3.returncode == 0, f"CLI overlay run failed:\n  stdout: {result3.stdout!r}\n  stderr: {result3.stderr!r}"
+        assert _command_output(result3) == ["mid"]
 
-    # The writable-overlay workdirs retain kernel overlayfs state after every
-    # run -- that leftover state is exactly what makes workdir reuse work (see
-    # the run 2 assertions above). Remove the dirs now so pytest can tear down
-    # tmp_path cleanly; otherwise it fails teardown with "Directory not empty".
-    # Overlayfs gives its internal work subdirectories mode 000, so a plain
-    # shutil.rmtree cannot traverse them -- chmod first, then descend.
-    for _wd in (workdir, workdir2):
-        _chmod_remove(_wd)
+
+@contextmanager
+def _remove_overlay_workdirs(*workdirs: Path):
+    """Yield, then remove overlay workdirs with chmod-awareness, guaranteed.
+
+    bwrap's overlayfs workdir gets an internal ``work`` subdirectory with mode
+    000 that ``shutil.rmtree`` cannot traverse. This yields and always removes
+    the given workdirs (via :func:`_chmod_remove`) in a ``finally``, so the
+    cleanup runs even if the test body raises or is interrupted mid-run. That
+    matters: if the mode-000 dir is left behind, the *next* pytest run's own
+    tmp_path teardown reports ``(rm_rf) error removing ... Directory not empty``
+    (OSError ENOTEMPTY), which is noisy and unacceptable in a clean suite.
+    """
+    try:
+        yield
+    finally:
+        for _wd in workdirs:
+            _chmod_remove(_wd)
 
 
 def _chmod_remove(dirpath: Path) -> None:
