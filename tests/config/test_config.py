@@ -77,10 +77,10 @@ def test_mount_build_try_rejects_create_source():
 
 
 def test_mount_build_tmpfs():
-    """Test tmpfs mount produces --tmpfs TARGET [SIZE]."""
+    """Test tmpfs mount produces --size SIZE --tmpfs TARGET."""
     mount = Mount(target="/data", type="tmpfs", size="100M")
-    # 100M = 104857600 bytes
-    assert mount.build() == ["--tmpfs", "/data", "104857600"]
+    # 100M = 104857600 bytes; bwrap's --size must precede the --tmpfs it sizes
+    assert mount.build() == ["--size", "104857600", "--tmpfs", "/data"]
 
     mount_no_size = Mount(target="/tmp", type="tmpfs", size="")
     assert mount_no_size.build() == ["--tmpfs", "/tmp"]

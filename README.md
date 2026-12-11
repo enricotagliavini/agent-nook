@@ -101,7 +101,7 @@ Fourteen mount types are supported:
 | `bind-try` | `--bind-try SRC DEST` | Like `bind`, but skipped if SRC does not exist |
 | `ro-bind-try` | `--ro-bind-try SRC DEST` | Like `ro-bind`, but skipped if SRC does not exist |
 | `dev-bind-try` | `--dev-bind-try SRC DEST` | Like `dev-bind`, but skipped if SRC does not exist |
-| `tmpfs` | `--tmpfs TARGET [SIZE]` | Temporary filesystem in memory |
+| `tmpfs` | `--size SIZE --tmpfs TARGET` | Temporary filesystem in memory |
 | `proc` | `--proc TARGET` | Proc filesystem |
 | `dev` | `--dev TARGET` | Dev filesystem |
 | `dir` | `--dir TARGET` | Directory without content check |
@@ -514,7 +514,7 @@ CLI equivalents:
 - `--dev-bind SRC:DEST` → `type: dev-bind`
 - `--bind-try SRC:DEST` → `type: bind-try` (skipped if SRC is missing)
 - `--ro-bind-try SRC:DEST` → `type: ro-bind-try` (skipped if SRC is missing)
-- `--tmpfs TARGET [SIZE]` → `type: tmpfs` with optional `size`
+- `--size SIZE --tmpfs TARGET` → `type: tmpfs` with optional `size`
 - `--proc TARGET` → `type: proc`
 - `--dev TARGET` → `type: dev`
 - `--dir TARGET` → `type: dir`

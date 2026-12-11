@@ -315,8 +315,12 @@ class Mount:
             if self.target is None:
                 raise ValueError("tmpfs mount requires a target")
             size_bytes = self._parse_size(self.size)
+            # bwrap's --size must precede the following --tmpfs; it sets the
+            # size (in bytes) of the *next* tmpfs mount. Emitting the size as a
+            # positional argument to --tmpfs (e.g. --tmpfs /tmp 4294967296) is
+            # invalid and ignored by bwrap.
             if size_bytes is not None and size_bytes > 0:
-                args.extend(["--tmpfs", self.target, str(size_bytes)])
+                args.extend(["--size", str(size_bytes), "--tmpfs", self.target])
             else:
                 args.extend(["--tmpfs", self.target])
 
@@ -765,7 +769,7 @@ class SandboxConfig:
         - type: "bind-try"   → --bind-try SRC DEST (skipped if source missing)
         - type: "ro-bind-try"→ --ro-bind-try SRC DEST (skipped if source missing)
         - type: "dev-bind-try"→ --dev-bind-try SRC DEST (skipped if source missing)
-        - type: "tmpfs"     → --tmpfs TARGET [SIZE]
+        - type: "tmpfs"     → --size SIZE --tmpfs TARGET
         - type: "proc"      → --proc TARGET
         - type: "dev"       → --dev TARGET
         - type: "dir"       → --dir TARGET

@@ -807,8 +807,8 @@ def test_load_from_dict_tmpfs_run_keeps_user_size():
     run_mount = next(m for m in config.mounts if m.target == "/run")
     assert run_mount.type == "tmpfs"
     assert run_mount.size == "256M"
-    # 256M = 268435456 bytes.
-    assert run_mount.build() == ["--tmpfs", "/run", "268435456"]
+    # 256M = 268435456 bytes; --size must precede the --tmpfs it sizes.
+    assert run_mount.build() == ["--size", "268435456", "--tmpfs", "/run"]
 
 
 def test_load_from_dict_non_tmpfs_run_rejected():

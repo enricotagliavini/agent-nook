@@ -18,7 +18,7 @@ name: "opencode-nook"
 # These provide private writable space within the sandbox.
 # The sandbox is a fresh container — these tmpfs mounts are the
 # only writable locations by default.
-# Mount type: tmpfs [size] → --tmpfs <target> [SIZE]
+# Mount type: tmpfs [size] → --size <SIZE> --tmpfs <target>
 #
 # /home    → User home directories (each agent gets a private /home)
 # /tmp     → Temporary files, cache, intermediate outputs
