@@ -214,6 +214,12 @@ class Mount:
     # matching this mount's materialized image layout, used by the builder when
     # this oci mount is the sandbox root. None for non-oci mounts or before build.
     resolved_env_path: str | None = field(default=None, repr=False)
+    # Computed at bwrap-build time (not settable in config): the best sandbox
+    # entry-point interpreter (python3 / sh) found inside this mount's
+    # materialized image, or None when the image has neither. Used by the
+    # builder to decide how to pass secrets down. None for non-oci mounts or
+    # before build.
+    resolved_interpreter: str | None = field(default=None, repr=False)
 
     def build(self, quiet: bool = True) -> list[str]:
         """Build the bwrap arguments for this mount.
@@ -482,11 +488,17 @@ class Mount:
         # not want pulled in at config.py module load. Placed after validation
         # so a malformed oci mount raises a clear ValueError before touching it.
         from agent_nook.sandbox.oci import materialize
+        from agent_nook.sandbox.oci import resolve_interpreter
         from agent_nook.sandbox.oci import resolve_root_path
 
         lower, upper, work = materialize(self, reset=self.reset, quiet=quiet)
         # Record the image's own PATH layout for the builder (root is this image).
         self.resolved_env_path = resolve_root_path(lower)
+        # Record the best entry-point interpreter (python3 / sh) for the builder
+        # to decide how to pass secrets down; None means the image can't run the
+        # secret wrapper (handled as a clean error by the builder).
+        interpreter = resolve_interpreter(lower)
+        self.resolved_interpreter = interpreter.name if interpreter is not None else None
         args: list[str] = ["--overlay-src", lower]
         if self.persist:
             args.extend(["--overlay", upper, work, target])

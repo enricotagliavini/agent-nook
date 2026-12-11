@@ -174,6 +174,34 @@ def _oci_root_path(mounts) -> str | None:
     return None
 
 
+def _oci_interpreter(mounts) -> str | None:
+    """The sandbox entry-point interpreter for an ``oci`` root mount, or None.
+
+    Reads ``resolved_interpreter`` (computed by the builder during mount
+    ordering from the materialized image layout). Returns ``"python3"`` or
+    ``"sh"`` — whichever the image can run — or ``None`` when the image has
+    neither. Only meaningful when the root *is* an OCI image (see
+    ``_has_oci_root``): for a non-OCI root the caller does not consult this.
+    """
+    for mount in mounts:
+        if getattr(mount, "type", None) == "oci" and mount.resolved_interpreter:
+            return mount.resolved_interpreter
+    return None
+
+
+def _has_oci_root(mounts) -> bool:
+    """Whether any mount declares an ``oci`` root.
+
+    The secrets wrapper must be run through an interpreter the sandbox
+    provides. For an OCI image that interpreter is resolved from the image
+    (``_oci_interpreter``); for a host-filesystem root it is the host's own
+    ``python3``. Detection is by mount ``type``, not by whether the image has
+    an interpreter — an empty image still *is* an OCI root and must raise a
+    clear error rather than silently fall back to a host interpreter.
+    """
+    return any(getattr(m, "type", None) == "oci" for m in mounts)
+
+
 # Host path bind-mounted read-only into an OCI-image root so the sandbox keeps
 # the host's resolver configuration. Container images frequently ship without
 # /etc/resolv.conf, which breaks DNS resolution and therefore all network use
@@ -406,11 +434,30 @@ class BwrapBuilder:
 
             # Env exposure is opt-in: when any secret exports a variable, the
             # wrapper reads the manifest and exports each var before exec. The
-            # wrapper ships without the exec bit, so it is run via python3.
+            # wrapper ships without the exec bit, so it is run via an
+            # interpreter the sandbox must provide. For an OCI image root the
+            # interpreter is picked from the image itself: python3 when present
+            # (finer manifest parsing), else a POSIX shell (sh). For a host
+            # filesystem root (ro-bind / /) there is no image to inspect, so we
+            # keep the long-standing contract of using the host's own python3.
+            # When an OCI image has neither python3 nor a shell, secrets cannot
+            # be passed down, so fail with a clear error.
             if secrets.needs_env:
                 args.extend(["--ro-bind", secrets.manifest_host_path, "/run/agent_nook_secrets.env"])
-                args.extend(["--bind", secrets.wrapper_host_path, "/run/secrets_env.py"])
-                command = ["python3", "/run/secrets_env.py", *command]
+                interpreter = _oci_interpreter(self._config.mounts) if _has_oci_root(self._config.mounts) else "python3"
+                if interpreter == "python3":
+                    args.extend(["--bind", secrets.wrapper_host_path, "/run/secrets_env.py"])
+                    command = ["python3", "/run/secrets_env.py", *command]
+                elif interpreter == "sh":
+                    args.extend(["--bind", secrets.shell_wrapper_host_path, "/run/secrets_env.sh"])
+                    command = ["sh", "/run/secrets_env.sh", *command]
+                else:
+                    raise RuntimeError(
+                        "cannot pass secrets into the sandbox: the OCI image root has "
+                        "neither a python3 nor a POSIX shell (/bin/sh) to run the secrets "
+                        "wrapper. Install an interpreter in the image, or drop the "
+                        "env-exposed secrets."
+                    )
 
         # Chdir
         if self._config.chdir:

@@ -147,6 +147,32 @@ def test_resolv_conf_bound_from_host(test_sandbox_run, _pooled_alpine) -> None:
 
 
 @pytest.mark.integration
+def test_shell_wrapper_exports_secret_in_pythonless_root(test_sandbox_run, _pooled_alpine) -> None:
+    """An env-exposed secret is exported via the POSIX-shell wrapper in a python-less (alpine) root.
+
+    Alpine ships busybox ``sh`` but not ``python3``, so the builder selects the
+    POSIX-shell ``secrets_env.sh`` wrapper (run via ``sh``) over the Python
+    wrapper. This exercises that wrapper end-to-end — reading the manifest,
+    exporting the variable, and execing the target — where the Python wrapper
+    is unavailable. The builder unit tests cover the *selection* in isolation;
+    this covers the shell script itself.
+    """
+    out = _run_ok(
+        test_sandbox_run,
+        "--oci-image",
+        _pooled_alpine,
+        "--pull",
+        "never",
+        "--secret",
+        "tok=cmd:printf shsecretvalue321",
+        "--secret-env",
+        "tok=SH_SECRET",
+        script="echo $SH_SECRET",
+    )
+    assert "shsecretvalue321" in out, f"Expected the secret exported via the sh wrapper, got: {out!r}"
+
+
+@pytest.mark.integration
 def test_writable_overlay_wiped_between_runs(test_sandbox_run, _isolated_alpine) -> None:
     """Writes under / land in the writable overlay (upper/) and never the cached
     image (lower/). With reset=True (the default) the overlay is wiped before

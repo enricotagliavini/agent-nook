@@ -61,6 +61,7 @@ if TYPE_CHECKING:
 __all__ = [
     "DigestLookupError",
     "ImageRecord",
+    "Interpreter",
     "OCIError",
     "PullResult",
     "cleanup",
@@ -70,6 +71,7 @@ __all__ = [
     "pull_image",
     "remove_image",
     "resolve_digest",
+    "resolve_interpreter",
     "sweep",
 ]
 
@@ -730,20 +732,79 @@ def materialize(
 def _container_realpath(root: Path, rel: str) -> str:
     """Resolve ``root/rel`` using the image's own view of symlinks.
 
-    A symlink target is interpreted relative to the image root: an absolute
-    target like ``/usr/bin`` means the image's ``/usr/bin``, not the host's.
-    So ``/bin`` -> ``/usr/bin`` and ``/usr/bin`` collapse to the same path.
+    Symlinks are walked the way the kernel does when it resolves an exec path
+    inside the image: an absolute target means the image's ``/usr/bin``, not
+    the host's (so ``/bin`` -> ``/usr/bin`` and ``/usr/bin`` collapse to the
+    same path), and a relative target is resolved against the symlink's own
+    directory rather than the image root. Resolving relative links against
+    ``root`` would let them point above the image onto the host, which is what
+    made a relative ``sh`` symlink (e.g. ``usr/bin/sh -> ../bin/busybox``)
+    resolve to a nonexistent path and wrongly report "no interpreter".
     """
     current = root / rel
     seen: set[str] = set()
     while current.is_symlink():
         target = os.readlink(str(current))
-        current = (root / target.lstrip("/")) if os.path.isabs(target) else (root / target)
+        # Absolute targets anchor at the image root; relative targets anchor at
+        # the symlink's own directory (kernel-style), so they never escape the
+        # image onto the host.
+        current = (root / target.lstrip("/")) if os.path.isabs(target) else current.parent / target
         key = str(current)
         if key in seen:
             break
         seen.add(key)
     return str(current)
+
+
+_BIN_DIRS = ("usr/local/sbin", "usr/local/bin", "usr/sbin", "usr/bin", "sbin", "bin")
+
+# Interpreter name checked first (the python wrapper gives finer control over
+# manifest parsing); a shell is always the fallback.
+_INTERPRETER_NAMES = ("python3", "sh")
+
+
+@dataclass(frozen=True)
+class Interpreter:
+    """A sandbox entry-point interpreter found inside a materialized image.
+
+    Attributes:
+        kind: ``"python"`` or ``"sh"`` — which interpreter was detected.
+        name: The executable name to invoke (``"python3"``, or ``"sh"``).
+    """
+
+    kind: str
+    name: str
+
+
+def resolve_interpreter(root: str | Path) -> Interpreter | None:
+    """Return the best sandbox entry-point interpreter in ``root``, or None.
+
+    Inspects the image's conventional binary directories (see ``_BIN_DIRS``)
+    for a ``python3`` executable first, then a ``sh``, returning the first
+    found as an :class:`Interpreter`. Returns ``None`` when neither is present.
+
+    The ordering matters: a shell is always available as a fallback, but a
+    python wrapper gives finer control over manifest parsing, so python wins.
+
+    Args:
+        root: The image root (the materialized lower layer) to inspect.
+
+    Returns:
+        An :class:`Interpreter` (``kind``/``name``) for the first interpreter
+        found, or ``None`` when the image has neither ``python3`` nor ``sh``.
+    """
+    base = Path(root)
+    for rel in _BIN_DIRS:
+        for name in _INTERPRETER_NAMES:
+            # Resolve the interpreter against the image's own root. A symlink
+            # whose target is absolute (e.g. alpine's /bin/sh -> /bin/busybox)
+            # must be walked under ``base``; following it through the HOST
+            # filesystem (the default ``Path.is_file``) resolves to a path that
+            # does not exist here and would wrongly report "no shell".
+            exe = _container_realpath(base, f"{rel}/{name}")
+            if exe and Path(exe).is_file() and os.access(exe, os.X_OK):
+                return Interpreter(kind="python" if name == "python3" else "sh", name=name)
+    return None
 
 
 def resolve_root_path(root: str | Path) -> str:
@@ -755,7 +816,7 @@ def resolve_root_path(root: str | Path) -> str:
     directory that is missing entirely). This mirrors container runtimes, which
     set PATH from the image rather than inheriting it from the host.
     """
-    candidates = ("usr/local/sbin", "usr/local/bin", "usr/sbin", "usr/bin", "sbin", "bin")
+    candidates = _BIN_DIRS
     seen: set[str] = set()
     included: list[str] = []
     for rel in candidates:

@@ -1061,3 +1061,81 @@ def test_pull_image_and_materialize_share_core(tmp_path, monkeypatch):
     oci.materialize(_oci_mount("ubuntu:24.04", pull="never"), cache_dir=str(tmp_path))
 
     assert len(calls) == 2
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# resolve_interpreter
+# ───────────────────────────────────────────────────────────────────────────────
+def _make_interpreter_root(
+    tmp_path: Path, *, python3: bool = False, sh_symlink: str | None = "absolute"
+) -> Path:
+    """Build a fake image root with the requested interpreters.
+
+    The three ``sh_symlink`` layouts mirror real-world shapes:
+      * ``'absolute'`` -- alpine: ``bin/sh -> /bin/busybox`` (absolute link);
+      * ``'relative'`` -- a usrmerge-style image: ``usr/bin/sh -> ../bin/busybox``
+                          (relative link whose target stays within the image);
+      * ``None``       -- ``bin/sh`` as a plain executable file.
+    The ``busybox`` target is a real executable so that following ``sh`` reports
+    a file; ``python3=True`` adds a real ``usr/bin/python3``.
+    """
+    root = tmp_path / "root"
+    if sh_symlink == "relative":
+        (root / "usr" / "bin").mkdir(parents=True)
+        busybox = root / "usr" / "bin" / "busybox"
+        os.symlink("../bin/busybox", root / "usr" / "bin" / "sh")
+    elif sh_symlink == "absolute":
+        (root / "bin").mkdir(parents=True)
+        busybox = root / "bin" / "busybox"
+        os.symlink("/bin/busybox", root / "bin" / "sh")
+    else:  # sh_symlink is None: a plain executable file, not a symlink
+        (root / "bin").mkdir(parents=True)
+        busybox = root / "bin" / "busybox"
+        plain_sh = root / "bin" / "sh"
+        plain_sh.write_bytes(b"#!x\n")
+        plain_sh.chmod(0o755)
+    busybox.write_bytes(b"#!x\n")
+    busybox.chmod(0o755)
+    if python3:
+        (root / "usr" / "bin").mkdir(parents=True, exist_ok=True)
+        py = root / "usr" / "bin" / "python3"
+        py.write_bytes(b"#!x\n")
+        py.chmod(0o755)
+    return root
+
+
+def test_resolve_interpreter_absolute_symlink_sh(tmp_path):
+    """A python-less root whose sh is an absolute symlink (alpine's /bin/sh -> /bin/busybox) is detected.
+
+    Regression for the host-symlink-following bug: ``Path.is_file`` on the
+    symlink resolves through the host, where ``/bin/busybox`` is absent, so
+    without image-root resolution the image wrongly reports "no shell".
+    """
+    interp = oci.resolve_interpreter(_make_interpreter_root(tmp_path))
+    assert interp is not None and interp.kind == "sh"
+
+
+def test_resolve_interpreter_relative_symlink_sh(tmp_path):
+    """A relative sh symlink (usrmerge image) is resolved via the image root."""
+    interp = oci.resolve_interpreter(_make_interpreter_root(tmp_path, sh_symlink="relative"))
+    assert interp is not None and interp.kind == "sh"
+
+
+def test_resolve_interpreter_python3_wins_over_symlink_sh(tmp_path):
+    """When both python3 and a symlinked sh exist, python3 is selected."""
+    interp = oci.resolve_interpreter(_make_interpreter_root(tmp_path, python3=True))
+    assert interp is not None and interp.kind == "python"
+
+
+def test_resolve_interpreter_plain_file_sh(tmp_path):
+    """A sh that is a plain executable file (not a symlink) is detected."""
+    interp = oci.resolve_interpreter(_make_interpreter_root(tmp_path, sh_symlink=None))
+    assert interp is not None and interp.kind == "sh"
+
+
+def test_resolve_interpreter_no_interpreter(tmp_path):
+    """A root with only busybox (no sh, no python3) returns None."""
+    root = tmp_path / "root"
+    (root / "bin").mkdir(parents=True)
+    (root / "bin" / "busybox").write_bytes(b"#!x\n")  # busybox present, but no sh/python3 entry points
+    assert oci.resolve_interpreter(root) is None

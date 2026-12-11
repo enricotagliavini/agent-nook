@@ -38,7 +38,7 @@ path = "src/agent_nook/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/agent_nook"]
-include = ["src/agent_nook/config/*.yaml"]
+include = ["src/agent_nook/config/*.yaml", "src/agent_nook/secrets_env.sh"]
 
 [tool.pytest.ini_options]
 markers = [
