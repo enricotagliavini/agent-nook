@@ -604,7 +604,7 @@ def _make_oci_mount_with_layout(monkeypatch, tmp_path, layout: dict[str, str]) -
     monkeypatch.setattr(
         oci_mod,
         "materialize",
-        lambda mount, reset=None, quiet=True: (str(lower), str(lower / "u"), str(lower / "w")),
+        lambda mount, reset=None, quiet=True: (str(lower), str(lower / "u"), str(lower / "w"), str(lower)),
     )
     return Mount(type="oci", image="docker://alpine:3.19")
 

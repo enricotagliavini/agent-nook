@@ -32,8 +32,10 @@ or a half-published ``lower.bak-<ts>`` behind. The periodic :func:`sweep` is a
 backstop for anything a handler misses.
 
 This module runs in the executor (``Mount.build`` -> ``config.py``), after the
-mount has been validated, and returns ``(lower, upper, work)`` host paths for
-the caller to emit as bwrap ``--overlay-src`` / ``--overlay`` args.
+mount has been validated, and returns ``(lower, upper, work, image_dir)`` host
+paths for the caller to emit as bwrap ``--overlay-src`` / ``--overlay`` args.
+The fourth element, ``image_dir``, is the persistent OCI layout directory and is
+used by the builder to read the image's own config (for the declared USER).
 """
 
 from __future__ import annotations
@@ -64,6 +66,7 @@ __all__ = [
     "Interpreter",
     "OCIError",
     "PullResult",
+    "ResolvedUser",
     "cleanup",
     "extract_merged",
     "list_images",
@@ -71,6 +74,7 @@ __all__ = [
     "pull_image",
     "remove_image",
     "resolve_digest",
+    "resolve_image_user",
     "resolve_interpreter",
     "sweep",
 ]
@@ -707,8 +711,10 @@ def materialize(
             progress report to the terminal.
 
     Returns:
-        A ``(lower, upper, work)`` tuple of absolute host paths for the bwrap
-        ``--overlay-src`` / ``--overlay`` args.
+        A ``(lower, upper, work, image_dir)`` tuple of absolute host paths for
+        the bwrap ``--overlay-src`` / ``--overlay`` args. The fourth element,
+        ``image_dir``, is the persistent OCI layout directory; the builder uses
+        it to read the image's own config (its declared USER).
 
     Raises:
         OCIError: If the image cannot be pulled, extracted, or published, or if
@@ -726,7 +732,12 @@ def materialize(
         policy = "never"
     reset_val = mount.reset if reset is None else reset
     _materialize_core(reference, image_dir, policy=policy, platform=platform, reset=reset_val, quiet=quiet)
-    return str(image_dir / "lower"), str(image_dir / "upper"), str(image_dir / "work")
+    return (
+        str(image_dir / "lower"),
+        str(image_dir / "upper"),
+        str(image_dir / "work"),
+        str(image_dir),
+    )
 
 
 def _container_realpath(root: Path, rel: str) -> str:
@@ -828,6 +839,155 @@ def resolve_root_path(root: str | Path) -> str:
         seen.add(real)
         included.append("/" + rel)
     return ":".join(included)
+
+
+@dataclass(frozen=True)
+class ResolvedUser:
+    """A sandbox identity resolved from an image's declared ``USER``.
+
+    Attributes:
+        uid: The concrete user id.
+        gid: The concrete group id. Falls back to ``uid`` when only a uid was
+            declared (matching container runtime behavior).
+    """
+
+    uid: int
+    gid: int
+
+
+def _read_passwd_entries(root: Path) -> dict[str, tuple[str, int, int]]:
+    """Return ``{name: (name, uid, gid)}`` from ``<root>/etc/passwd`` (best effort).
+
+    Missing/malformed files yield an empty mapping (an empty image simply has no
+    names to resolve against).
+    """
+    entries: dict[str, tuple[str, int, int]] = {}
+    path = root / "etc" / "passwd"
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except (FileNotFoundError, NotADirectoryError, OSError):
+        return entries
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(":")
+        if len(parts) < 4 or not parts[2].isdigit() or not parts[3].isdigit():
+            continue
+        entries[parts[0]] = (parts[0], int(parts[2]), int(parts[3]))
+    return entries
+
+
+def _read_group_entries(root: Path) -> dict[str, int]:
+    """Return ``{name: gid}`` from ``<root>/etc/group`` (best effort)."""
+    entries: dict[str, int] = {}
+    path = root / "etc" / "group"
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except (FileNotFoundError, NotADirectoryError, OSError):
+        return entries
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(":")
+        if len(parts) < 3 or not parts[2].isdigit():
+            continue
+        entries[parts[0]] = int(parts[2])
+    return entries
+
+
+def resolve_user(root: str | Path, user: str) -> ResolvedUser | None:
+    """Resolve an image's ``config.User`` to concrete ``uid``/``gid``.
+
+    ``user`` is the image's declared USER value: ``"www-data"``, ``"1000"``,
+    ``"1000:3000"`` or ``"www-data:www"``. Names are resolved against the
+    materialized image's own ``/etc/passwd`` and ``/etc/group`` (via ``root``,
+    the materialized lower layer), mirroring container runtimes which resolve
+    the declared user inside the image rather than on the host.
+
+    Args:
+        root: The image root (materialized lower layer) providing name
+            resolution.
+        user: The image's declared ``User`` value.
+
+    Returns:
+        A :class:`ResolvedUser`, or ``None`` when ``user`` is empty or its uid
+        cannot be resolved to a name/number. When the gid cannot be resolved it
+        falls back to the uid (the runtime default for a lone uid).
+    """
+    if not user:
+        return None
+    root = Path(root)
+    parts = user.split(":")
+    uid_part, gid_part = parts[0], (parts[1] if len(parts) > 1 else None)
+
+    passwd = _read_passwd_entries(root)
+    groups = _read_group_entries(root)
+
+    # Resolve the uid: numeric ids first, then by name.
+    if uid_part.isdigit():
+        uid = int(uid_part)
+    elif uid_part in passwd:
+        uid = passwd[uid_part][1]
+    else:
+        uid = None
+
+    # Resolve the gid: an explicit gid wins, else the user's primary gid, else
+    # the uid itself (runtimes default a lone uid to its own gid).
+    gid: int | None = None
+    if gid_part is not None:
+        if gid_part.isdigit():
+            gid = int(gid_part)
+        elif gid_part in groups:
+            gid = groups[gid_part]
+    elif uid_part in passwd:
+        gid = passwd[uid_part][2]
+    elif uid is not None:
+        gid = uid
+
+    if uid is None:
+        return None
+    return ResolvedUser(uid=uid, gid=gid if gid is not None else uid)
+
+
+def resolve_image_user(image_dir: str | Path, root: str | Path) -> ResolvedUser | None:
+    """Return an image's declared USER as concrete uid/gid, or None.
+
+    Reads the image's own config blob (referenced by the manifest's ``config``
+    descriptor) from the OCI layout at ``image_dir``, extracts
+    ``config.User``, and resolves it via :func:`resolve_user` using the
+    materialized image root at ``root``. The config blob is always gzipped.
+
+    Returns ``None`` when the image declares no user (the builder then defaults
+    to root, ``0:0``) or when the layout/config is unreadable. A malformed or
+    unreadable config falls back to root rather than breaking the whole run.
+    """
+    layout = Path(image_dir)
+    try:
+        manifest = _read_manifest(layout, None)
+    except (OSError, OCIError):
+        return None
+    config_desc = manifest.get("config")
+    if not config_desc:
+        return None
+    digest = config_desc.get("digest")
+    media_type = config_desc.get("mediaType", "")
+    if not digest:
+        return None
+    blob = _blob_path(layout, digest)
+    if not blob.exists():
+        return None
+    try:
+        raw = blob.read_bytes()
+        decompressed = _decompress(raw, media_type)
+        config = json.loads(decompressed)
+    except (OSError, EOFError, ValueError):
+        return None
+    user = config.get("User")
+    if not user:
+        return None
+    return resolve_user(root, user)
 
 
 def _materialize_core(

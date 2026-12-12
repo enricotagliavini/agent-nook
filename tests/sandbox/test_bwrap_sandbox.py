@@ -580,7 +580,7 @@ def test_run_materializes_oci_mount_before_bwrap(tmp_path, monkeypatch):
 
     def _materialize(m, **kw):
         mount_ref["mount"] = m
-        return ("/img-lower", "/img-upper", "/img-work")
+        return ("/img-lower", "/img-upper", "/img-work", "/img-layout")
 
     monkeypatch.setattr(oci, "materialize", _materialize)
     calls = _mock_bwrap(monkeypatch)
@@ -611,7 +611,7 @@ def test_run_forwards_quiet_to_materialize(tmp_path, monkeypatch):
 
     def _materialize(m, **kw):
         seen["quiet"] = kw.get("quiet")
-        return ("/img-lower", "/img-upper", "/img-work")
+        return ("/img-lower", "/img-upper", "/img-work", "/img-layout")
 
     monkeypatch.setattr(oci, "materialize", _materialize)
     _mock_bwrap(monkeypatch)
@@ -635,7 +635,7 @@ def test_run_forwards_quiet_to_materialize(tmp_path, monkeypatch):
 def test_run_cleans_oci_staging_in_finally(tmp_path, monkeypatch):
     """run() sweeps oci staging in finally, even when bwrap raises."""
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
-    monkeypatch.setattr(oci, "materialize", lambda m, **kw: ("/img-lower", "/img-upper", "/img-work"))
+    monkeypatch.setattr(oci, "materialize", lambda m, **kw: ("/img-lower", "/img-upper", "/img-work", "/img-layout"))
     cleaned = []
     monkeypatch.setattr(oci, "cleanup", lambda **kw: cleaned.append(True))
 

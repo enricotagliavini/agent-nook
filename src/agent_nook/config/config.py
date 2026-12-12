@@ -78,12 +78,27 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from dataclasses import field
+from typing import TYPE_CHECKING
 from typing import Any
 
 from agent_nook.utils.logger import main_logger
 
 
+if TYPE_CHECKING:
+    from agent_nook.sandbox.oci import ResolvedUser
+
+
 _logger = main_logger(__name__)
+
+
+# Sentinel for SandboxConfig.uid / SandboxConfig.gid. The loader substitutes
+# it for an OCI-image root (the whole sandbox root) when the user did not
+# explicitly provide a uid/gid. The builder replaces it at build time with the
+# image's own declared USER (from the image's config blob): an OCI root then
+# runs as whatever USER the image specifies, or root (0:0) when the image
+# declares none. A real uid is always >= 0, so -1 is an unambiguous "not yet
+# resolved" marker that a CLI/config value can never collide with.
+OCI_USER_UNRESOLVED = -1
 
 
 @dataclass
@@ -220,6 +235,11 @@ class Mount:
     # builder to decide how to pass secrets down. None for non-oci mounts or
     # before build.
     resolved_interpreter: str | None = field(default=None, repr=False)
+    # The image's declared USER resolved to a concrete uid/gid, read from the
+    # materialized layout during mount ordering. None unless this mount is an
+    # oci root that declared a USER. The builder reads it to replace the
+    # OCI_USER_UNRESOLVED sentinel set by the loader (see that constant).
+    resolved_user: ResolvedUser | None = field(default=None, repr=False)
 
     def build(self, quiet: bool = True) -> list[str]:
         """Build the bwrap arguments for this mount.
@@ -488,12 +508,17 @@ class Mount:
         # not want pulled in at config.py module load. Placed after validation
         # so a malformed oci mount raises a clear ValueError before touching it.
         from agent_nook.sandbox.oci import materialize
+        from agent_nook.sandbox.oci import resolve_image_user
         from agent_nook.sandbox.oci import resolve_interpreter
         from agent_nook.sandbox.oci import resolve_root_path
 
-        lower, upper, work = materialize(self, reset=self.reset, quiet=quiet)
+        lower, upper, work, image_dir = materialize(self, reset=self.reset, quiet=quiet)
         # Record the image's own PATH layout for the builder (root is this image).
         self.resolved_env_path = resolve_root_path(lower)
+        # Record the image's declared USER as a concrete uid/gid so the builder
+        # can honor it when resolving the OCI_USER_UNRESOLVED sentinel: None
+        # means the image declares no user (the builder then defaults to root).
+        self.resolved_user = resolve_image_user(image_dir, lower)
         # Record the best entry-point interpreter (python3 / sh) for the builder
         # to decide how to pass secrets down; None means the image can't run the
         # secret wrapper (handled as a clean error by the builder).
@@ -792,8 +817,14 @@ class SandboxConfig:
         - timeout: 0.5                   → Command fails after half a second
 
     Identity:
-        - uid: int or None (default) → No override; the sandboxed process
-          runs as the host user. When set, bwrap's --uid runs it as this uid.
+        - uid: int or None (default) → Override handling depends on the sandbox
+          root. For an ``oci`` mount (the whole root) the loader substitutes the
+          ``OCI_USER_UNRESOLVED`` sentinel when unset: the host user almost
+          never exists inside a bare image, so the builder resolves the sentinel
+          to the image's own declared USER (or root, 0:0, when the image
+          declares none). For a host/bind root the default is ``None`` (run as
+          the host user). An explicit CLI/config value always wins. When set
+          (a real uid), bwrap's --uid runs it as this uid.
           Requires --unshare-user (enabled by default in the config).
         - gid: int or None (default) → Same, for the group (bwrap's --gid).
 

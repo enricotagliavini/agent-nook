@@ -477,7 +477,7 @@ def test_materialize_never_uses_cache(tmp_path, monkeypatch):
     oci._write_meta(image_dir, "ubuntu:24.04", "sha256:cached", None)
     monkeypatch.setattr(oci.subprocess, "run", _blocking_run)
 
-    lower, upper, work = oci.materialize(_oci_mount("ubuntu:24.04", pull="never"), cache_dir=str(tmp_path))
+    lower, upper, work, _image_dir = oci.materialize(_oci_mount("ubuntu:24.04", pull="never"), cache_dir=str(tmp_path))
 
     assert Path(lower).name == "lower"
     assert Path(upper).name == "upper"
@@ -499,7 +499,7 @@ def test_materialize_newer_up_to_date(tmp_path, monkeypatch):
     oci._write_meta(image_dir, "ubuntu:24.04", "sha256:same", None)
     monkeypatch.setattr(oci.subprocess, "run", _fake_run(stdout="sha256:same\n"))
 
-    lower, _upper, _work = oci.materialize(_oci_mount("ubuntu:24.04", pull="newer"), cache_dir=str(tmp_path))
+    lower, _upper, _work, _image_dir = oci.materialize(_oci_mount("ubuntu:24.04", pull="newer"), cache_dir=str(tmp_path))
 
     assert Path(lower).name == "lower"
     assert not any(tmp_path.glob("**/rootfs"))  # nothing was extracted
@@ -524,7 +524,7 @@ def test_materialize_newer_pulls_when_digest_changes(tmp_path, monkeypatch):
 
     monkeypatch.setattr(oci, "_pull_and_extract", _fake_pull)
 
-    _lower, _upper, _work = oci.materialize(_oci_mount("ubuntu:24.04", pull="newer"), cache_dir=str(tmp_path))
+    _lower, _upper, _work, _image_dir = oci.materialize(_oci_mount("ubuntu:24.04", pull="newer"), cache_dir=str(tmp_path))
 
     assert published["digest"] == "sha256:new"
     assert (image_dir / "lower" / "f.txt").read_bytes() == b"data"
@@ -539,7 +539,7 @@ def test_materialize_newer_offline_reuses_cache(tmp_path, monkeypatch):
     oci._write_meta(image_dir, "ubuntu:24.04", "sha256:cached", None)
     monkeypatch.setattr(oci.subprocess, "run", _fake_run(returncode=1, stderr="offline"))
 
-    lower, _upper, _work = oci.materialize(_oci_mount("ubuntu:24.04", pull="newer"), cache_dir=str(tmp_path))
+    lower, _upper, _work, _image_dir = oci.materialize(_oci_mount("ubuntu:24.04", pull="newer"), cache_dir=str(tmp_path))
 
     assert Path(lower).name == "lower"
 
@@ -563,7 +563,7 @@ def test_materialize_reset_discards_overlay_keeps_image(tmp_path, monkeypatch):
     oci._write_meta(image_dir, "ubuntu:24.04", "sha256:cached", None)
     monkeypatch.setattr(oci.subprocess, "run", _blocking_run)
 
-    lower, upper, work = oci.materialize(_oci_mount("ubuntu:24.04", pull="never", reset=True), cache_dir=str(tmp_path))
+    lower, upper, work, _image_dir = oci.materialize(_oci_mount("ubuntu:24.04", pull="never", reset=True), cache_dir=str(tmp_path))
 
     assert Path(lower).name == "lower"
     assert (image_dir / "lower" / "keep.txt").read_bytes() == b"image"  # cached image kept
@@ -586,7 +586,7 @@ def test_materialize_wipes_overlay_by_default(tmp_path, monkeypatch):
     monkeypatch.setattr(oci.subprocess, "run", _blocking_run)
 
     # No reset arg → the mount's default (True) applies.
-    lower, _upper, _work = oci.materialize(Mount(image="ubuntu:24.04", type="oci"), cache_dir=str(tmp_path))
+    lower, _upper, _work, _image_dir = oci.materialize(Mount(image="ubuntu:24.04", type="oci"), cache_dir=str(tmp_path))
 
     assert Path(lower).name == "lower"
     assert (image_dir / "lower" / "keep.txt").read_bytes() == b"image"  # cached image kept
@@ -640,7 +640,7 @@ def test_materialize_removes_staging_after_publish(tmp_path, monkeypatch):
     cache = tmp_path
     (cache / ".staging").mkdir()
     (cache / ".staging" / "leftover").mkdir()  # pre-existing staging should remain untouched
-    lower, _upper, _work = oci.materialize(_oci_mount("ubuntu:24.04", pull="newer"), cache_dir=str(cache))
+    lower, _upper, _work, _image_dir = oci.materialize(_oci_mount("ubuntu:24.04", pull="newer"), cache_dir=str(cache))
 
     assert (Path(lower) / "f.txt").read_bytes() == b"data"
     # the uuid staging tree this run created is gone; the pre-existing one is untouched
@@ -1139,3 +1139,106 @@ def test_resolve_interpreter_no_interpreter(tmp_path):
     (root / "bin").mkdir(parents=True)
     (root / "bin" / "busybox").write_bytes(b"#!x\n")  # busybox present, but no sh/python3 entry points
     assert oci.resolve_interpreter(root) is None
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# resolve_user / resolve_image_user
+# ───────────────────────────────────────────────────────────────────────────────
+def _make_image_root(tmp_path: Path) -> Path:
+    """Build a fake materialized image root with ``/etc/passwd`` and ``/etc/group``."""
+    root = tmp_path / "root"
+    etc = root / "etc"
+    etc.mkdir(parents=True)
+    # name:password:uid:gid:gecos:home:shell
+    (etc / "passwd").write_text(
+        "root:x:0:0:root:/root:/bin/bash\n"
+        "www-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\n"
+        "app:x:1000:1000:app:/home/app:/bin/sh\n"
+    )
+    # name:password:gid:members
+    (etc / "group").write_text("root:x:0:\nwww:x:3000:\nwww-data:x:33:\napp:x:1000:\n")
+    return root
+
+
+def test_resolve_user_numeric_uid_falls_back_to_uid_for_gid(tmp_path):
+    """A bare numeric user resolves directly; gid falls back to the uid."""
+    user = oci.resolve_user(_make_image_root(tmp_path), "1000")
+    assert user == oci.ResolvedUser(uid=1000, gid=1000)
+
+
+def test_resolve_user_numeric_uid_with_gid(tmp_path):
+    """A numeric uid:gid pair resolves both numbers directly."""
+    user = oci.resolve_user(_make_image_root(tmp_path), "1000:3000")
+    assert user == oci.ResolvedUser(uid=1000, gid=3000)
+
+
+def test_resolve_user_name_via_passwd_and_primary_gid(tmp_path):
+    """A bare name resolves via /etc/passwd; gid via the entry's primary gid."""
+    user = oci.resolve_user(_make_image_root(tmp_path), "www-data")
+    assert user == oci.ResolvedUser(uid=33, gid=33)
+
+
+def test_resolve_user_name_with_group_name(tmp_path):
+    """A name:group pair resolves the uid via /etc/passwd and the gid via /etc/group."""
+    user = oci.resolve_user(_make_image_root(tmp_path), "www-data:www")
+    assert user == oci.ResolvedUser(uid=33, gid=3000)
+
+
+def test_resolve_user_empty_returns_none(tmp_path):
+    """An empty user string returns None."""
+    assert oci.resolve_user(_make_image_root(tmp_path), "") is None
+
+
+def test_resolve_user_unknown_name_returns_none(tmp_path):
+    """A name with no /etc/passwd entry returns None."""
+    assert oci.resolve_user(_make_image_root(tmp_path), "nobody:nogroup") is None
+
+
+def _make_oci_layout(tmp_path: Path, *, user: str | None = "app") -> Path:
+    """Build a fake OCI layout with an ``index.json`` and a gzipped config blob.
+
+    The manifest blob is plain JSON (``_read_json`` reads it verbatim); the
+    config blob is gzip-compressed (``_decompress`` handles it). The digest used
+    as each blob's filename only needs to match the descriptor, so the real
+    SHA-256 of the written bytes is used.
+    """
+    layout = tmp_path / "layout"
+    blobs = layout / "blobs" / "sha256"
+    blobs.mkdir(parents=True)
+
+    def _write(blob: bytes) -> str:
+        digest = "sha256:" + hashlib.sha256(blob).hexdigest()
+        (blobs / digest.split(":", 1)[1]).write_bytes(blob)
+        return digest
+
+    manifest = {}
+    if user is not None:
+        config_digest = _write(gzip.compress(json.dumps({"User": user}).encode()))
+        manifest["config"] = {"digest": config_digest}
+    manifest_digest = _write(json.dumps(manifest).encode())
+    (
+        layout / "index.json"
+    ).write_text(json.dumps({"manifests": [{"descriptor": {"digest": manifest_digest}}]}))
+    return layout
+
+
+def test_resolve_image_user_reads_config_user(tmp_path):
+    """The config blob's User is read, decompressed and resolved via the image root."""
+    layout = _make_oci_layout(tmp_path, user="www-data")
+    user = oci.resolve_image_user(layout, _make_image_root(tmp_path))
+    assert user == oci.ResolvedUser(uid=33, gid=33)
+
+
+def test_resolve_image_user_no_user_declared_returns_none(tmp_path):
+    """A config with no User returns None (the builder then defaults to root)."""
+    layout = _make_oci_layout(tmp_path, user=None)
+    assert oci.resolve_image_user(layout, _make_image_root(tmp_path)) is None
+
+
+def test_resolve_image_user_missing_layout_returns_none(tmp_path):
+    """An unreadable/missing layout returns None rather than raising.
+
+    Regression guard: a layout without ``index.json`` (e.g. a stubbed
+    ``image_dir``) must fall back to root, not crash the build.
+    """
+    assert oci.resolve_image_user(tmp_path / "does-not-exist", _make_image_root(tmp_path)) is None

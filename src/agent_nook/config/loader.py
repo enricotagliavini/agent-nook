@@ -18,6 +18,7 @@ import yaml
 
 
 try:
+    from agent_nook.config.config import OCI_USER_UNRESOLVED
     from agent_nook.config.config import CapabilitySet
     from agent_nook.config.config import ConfigValidationError
     from agent_nook.config.config import Mount
@@ -26,6 +27,7 @@ try:
     from agent_nook.config.config import SandboxConfig
     from agent_nook.config.config import Secret
 except ImportError:
+    from ..config.config import OCI_USER_UNRESOLVED
     from ..config.config import CapabilitySet
     from ..config.config import ConfigValidationError
     from ..config.config import Mount
@@ -509,6 +511,19 @@ class ConfigLoader:
         hostname = data.get("hostname")
         timeout = data.get("timeout")
 
+        # For an OCI-image root (the whole sandbox root), substitute the
+        # OCI_USER_UNRESOLVED sentinel when the user did not explicitly set a
+        # uid/gid: the host user almost never exists inside a bare image, so
+        # the builder resolves the sentinel to the image's own declared USER
+        # (or root, 0:0, when the image declares none). Left as None for
+        # host/bind roots, so the sandbox runs as the host user. An explicit
+        # CLI/config value is never the sentinel and always wins.
+        uid = data.get("uid")
+        gid = data.get("gid")
+        if any(m.type == "oci" for m in mounts):
+            uid = OCI_USER_UNRESOLVED if uid is None else uid
+            gid = OCI_USER_UNRESOLVED if gid is None else gid
+
         return SandboxConfig(
             name=data["name"],
             chdir=data.get("chdir"),
@@ -519,8 +534,8 @@ class ConfigLoader:
             secrets=secrets,
             die_with_parent=data.get("die_with_parent", True),
             new_session=data.get("new_session", True),
-            uid=data.get("uid"),
-            gid=data.get("gid"),
+            uid=uid,
+            gid=gid,
             hostname=hostname,
             timeout=timeout,
             env_vars=env_vars,

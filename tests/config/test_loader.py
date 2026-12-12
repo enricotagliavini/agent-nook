@@ -5,6 +5,7 @@ import os
 
 import pytest
 
+from agent_nook.config.config import OCI_USER_UNRESOLVED
 from agent_nook.config.config import SandboxConfig
 from agent_nook.config.loader import ConfigLoader
 from agent_nook.config.loader import ConfigValidationError
@@ -225,6 +226,8 @@ def _make_run_args(
     secret_env: list[str] | None = None,
     oci_image: str | None = None,
     pull: str | None = None,
+    uid: int | None = None,
+    gid: int | None = None,
 ) -> argparse.Namespace:
     """Build a minimal argparse.Namespace mimicking `agent-nook run` flags."""
     return argparse.Namespace(
@@ -243,6 +246,8 @@ def _make_run_args(
         unset_env=[],
         oci_image=oci_image,
         pull=pull,
+        uid=uid,
+        gid=gid,
         secret=secrets if secrets is not None else [],
         secret_env=secret_env if secret_env is not None else [],
     )
@@ -293,6 +298,52 @@ def test_load_from_dict_uid_gid_default_none():
     config = ConfigLoader().load_from_dict({"name": "test", "mounts": [{"target": "/run", "type": "tmpfs"}]})
     assert config.uid is None
     assert config.gid is None
+
+
+def test_load_from_dict_oci_root_defaults_to_unresolved_sentinel():
+    """An oci-image root gets the OCI_USER_UNRESOLVED sentinel (not a concrete uid).
+
+    The builder resolves the sentinel to the image's declared USER (or root,
+    0/0) at build time; the loader only records that the value is pending.
+    """
+    config = ConfigLoader().load_from_dict({"name": "test", "mounts": [{"type": "oci", "image": "docker://alpine:3.19"}]})
+    assert config.uid == OCI_USER_UNRESOLVED
+    assert config.gid == OCI_USER_UNRESOLVED
+
+
+def test_load_from_dict_oci_root_preserves_explicit_overrides():
+    """An explicit uid/gid still wins over the OCI-root default of 0."""
+    config = ConfigLoader().load_from_dict(
+        {"name": "test", "mounts": [{"type": "oci", "image": "docker://alpine:3.19"}], "uid": 1000, "gid": 1000}
+    )
+    assert config.uid == 1000
+    assert config.gid == 1000
+
+
+def test_load_from_dict_non_oci_ro_bind_root_stays_host_user():
+    """A host/bind root leaves uid/gid unset (run as the host user)."""
+    config = ConfigLoader().load_from_dict({"name": "test", "mounts": [{"source": "/", "target": "/", "type": "ro-bind"}]})
+    assert config.uid is None
+    assert config.gid is None
+
+
+def test_load_with_overrides_oci_image_defaults_to_unresolved_sentinel(tmp_path):
+    """A CLI --oci-image root gets the sentinel unless --uid/--gid are given."""
+    config_file = tmp_path / "oci.yaml"
+    config_file.write_text("name: test\n", encoding="utf-8")
+
+    # No --uid/--gid: the oci image root gets the unresolved sentinel (resolved
+    # by the builder to the image's declared USER, or root, 0/0).
+    config = ConfigLoader().load_with_overrides(_make_run_args(oci_image="docker://alpine:3.19"), path=str(config_file))
+    assert config.uid == OCI_USER_UNRESOLVED
+    assert config.gid == OCI_USER_UNRESOLVED
+
+    # Explicit --uid/--gid override the OCI-root sentinel.
+    config = ConfigLoader().load_with_overrides(
+        _make_run_args(oci_image="docker://alpine:3.19", uid=1000, gid=1000), path=str(config_file)
+    )
+    assert config.uid == 1000
+    assert config.gid == 1000
 
 
 def test_load_from_dict_uid_wrong_type_errors():

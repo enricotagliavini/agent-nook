@@ -41,10 +41,12 @@ from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from agent_nook.config.config import OCI_USER_UNRESOLVED
 from agent_nook.config.config import SandboxConfig
 
 
 if TYPE_CHECKING:
+    from agent_nook.sandbox.oci import ResolvedUser
     from agent_nook.sandbox.secret import SecretsBundle
 
 
@@ -189,6 +191,21 @@ def _oci_interpreter(mounts) -> str | None:
     return None
 
 
+def _oci_resolved_user(mounts) -> ResolvedUser | None:
+    """The image's declared USER as uid/gid for an ``oci`` root mount, or None.
+
+    Reads ``resolved_user`` (computed by the builder during mount ordering from
+    the materialized image layout via :func:`agent_nook.sandbox.oci.resolve_image_user`).
+    Returns ``None`` when no mount is an OCI root or the image declares no user
+    (the builder then defaults to root, ``0:0``). Only the OCI image itself is
+    inspected, never the surrounding mount chain.
+    """
+    for mount in mounts:
+        if getattr(mount, "type", None) == "oci" and mount.resolved_user is not None:
+            return mount.resolved_user
+    return None
+
+
 def _has_oci_root(mounts) -> bool:
     """Whether any mount declares an ``oci`` root.
 
@@ -324,19 +341,31 @@ class BwrapBuilder:
         if self._config.new_session:
             args.append("--new-session")
 
-        # Custom uid / gid (bwrap's --uid / --gid). Requires --unshare-user,
-        # which the default config enables. Emitted only when set so the
-        # common case (run as the host user) is unaffected.
-        if self._config.uid is not None:
-            args.extend(["--uid", str(self._config.uid)])
-        if self._config.gid is not None:
-            args.extend(["--gid", str(self._config.gid)])
-
         # Get mounts in topologically sorted order (parents before children)
         mount_args_list = build_mounts_order(self._config, quiet=quiet)
 
         for mount_args in mount_args_list:
             args.extend(mount_args)
+
+        # Custom uid / gid (bwrap's --uid / --gid). Requires --unshare-user,
+        # which the default config enables. Emitted once, after materialization,
+        # so an OCI-image root can honor its own declared USER: for the sentinel
+        # the loader substitutes when an OCI root declares no user, substitute
+        # the image's resolved user (or root, 0:0, when the image declares
+        # none). An explicit CLI/config value is never the sentinel and thus
+        # always wins.
+        uid = self._config.uid
+        gid = self._config.gid
+        if OCI_USER_UNRESOLVED in (uid, gid):
+            image_user = _oci_resolved_user(self._config.mounts)
+            if uid == OCI_USER_UNRESOLVED:
+                uid = image_user.uid if image_user is not None else 0
+            if gid == OCI_USER_UNRESOLVED:
+                gid = image_user.gid if image_user is not None else 0
+        if uid is not None:
+            args.extend(["--uid", str(uid)])
+        if gid is not None:
+            args.extend(["--gid", str(gid)])
 
         # Container images frequently omit /etc/resolv.conf, which breaks DNS
         # resolution and therefore all network use inside the sandbox. When an

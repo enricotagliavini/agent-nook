@@ -189,7 +189,7 @@ def _oci_root(monkeypatch, tmp_path, *, python3=False, sh=False, sh_in_merged_bi
     monkeypatch.setattr(
         oci_mod,
         "materialize",
-        lambda mount, reset=None, quiet=True: (str(lower), str(lower / "u"), str(lower / "w")),
+        lambda mount, reset=None, quiet=True: (str(lower), str(lower / "u"), str(lower / "w"), str(lower)),
     )
     return Mount(type="oci", image="docker://alpine:3.19")
 
