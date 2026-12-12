@@ -218,9 +218,7 @@ def _image_dir(cache: Path, reference: str) -> Path:
     return cache / "oci" / _sanitize_ref(reference)
 
 
-def _resolve_image_target(
-    cache: Path, target: str, *, name: str | None = None
-) -> tuple[str, Path, str | None]:
+def _resolve_image_target(cache: Path, target: str, *, name: str | None = None) -> tuple[str, Path, str | None]:
     """Resolve a ``--oci-image`` / ``rm`` / ``image pull`` target to
     ``(reference, image_dir, platform)``.
 
