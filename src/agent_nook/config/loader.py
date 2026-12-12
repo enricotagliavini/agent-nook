@@ -354,16 +354,20 @@ class ConfigLoader:
                 if isinstance(mount, dict) and mount.get("type") == "oci":
                     mount["pull"] = pull_policy
 
-        # Override capabilities with --cap-add / --cap-drop
+        # Override capabilities with --cap-add / --cap-drop.
+        # Write to "keep" / "drop": those are the keys _parse_capabilities reads
+        # (and the canonical schema keys). Writing to any other name (e.g.
+        # "kept"/"dropped") would silently drop the override, since _parse_
+        # capabilities only reads "keep"/"drop".
         for cap in getattr(args, "cap_add", []):
-            if "kept" not in result.get("capabilities", {}):
-                result.setdefault("capabilities", {})["kept"] = []
-            result["capabilities"]["kept"].append(cap)
+            if "keep" not in result.get("capabilities", {}):
+                result.setdefault("capabilities", {})["keep"] = []
+            result["capabilities"]["keep"].append(cap)
 
         for cap in getattr(args, "cap_drop", []):
-            if "dropped" not in result.get("capabilities", {}):
-                result.setdefault("capabilities", {})["dropped"] = []
-            result["capabilities"]["dropped"].append(cap)
+            if "drop" not in result.get("capabilities", {}):
+                result.setdefault("capabilities", {})["drop"] = []
+            result["capabilities"]["drop"].append(cap)
 
         # Override unshare with --unshare (comma-separated list)
         for ns_str in getattr(args, "unshare", []):

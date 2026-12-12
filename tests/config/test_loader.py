@@ -228,6 +228,8 @@ def _make_run_args(
     pull: str | None = None,
     uid: int | None = None,
     gid: int | None = None,
+    cap_add: list[str] | None = None,
+    cap_drop: list[str] | None = None,
 ) -> argparse.Namespace:
     """Build a minimal argparse.Namespace mimicking `agent-nook run` flags."""
     return argparse.Namespace(
@@ -239,8 +241,8 @@ def _make_run_args(
         timeout=timeout,
         bind=bind or [],
         ro_bind=[],
-        cap_add=[],
-        cap_drop=[],
+        cap_add=cap_add or [],
+        cap_drop=cap_drop or [],
         unshare=[],
         env=[],
         unset_env=[],
@@ -277,6 +279,45 @@ def test_load_with_overrides_no_timeout_flag_keeps_config(tmp_path):
     config = ConfigLoader().load_with_overrides(_make_run_args([]), path=str(config_file))
 
     assert config.timeout == 60
+
+
+def _cap_config_yaml() -> str:
+    """Minimal runnable config with a capabilities block (drop ALL, keep none)."""
+    return "name: test\nmounts:\n  - target: /tmp\n    type: tmpfs\ncapabilities:\n  drop:\n    - ALL\n  keep: []\n"
+
+
+def test_cli_cap_add_override_is_honored(tmp_path):
+    """A --cap-add CLI flag lands in CapabilitySet.kept (regression: the
+    override was silently dropped before the fix)."""
+    config_file = tmp_path / "sandbox.yaml"
+    config_file.write_text(_cap_config_yaml(), encoding="utf-8")
+
+    config = ConfigLoader().load_with_overrides(_make_run_args([], cap_add=["CAP_DAC_OVERRIDE"]), path=str(config_file))
+
+    assert config.capabilities.kept == ["CAP_DAC_OVERRIDE"]
+    assert config.capabilities.dropped == ["ALL"]
+    assert config.capabilities.build() == ["--cap-drop", "ALL", "--cap-add", "CAP_DAC_OVERRIDE"]
+
+
+def test_cli_cap_drop_append_to_config_drop(tmp_path):
+    """A --cap-drop CLI flag is appended to the config-file drop list."""
+    config_file = tmp_path / "sandbox.yaml"
+    config_file.write_text(_cap_config_yaml(), encoding="utf-8")
+
+    config = ConfigLoader().load_with_overrides(_make_run_args([], cap_drop=["CAP_SYS_ADMIN"]), path=str(config_file))
+
+    assert config.capabilities.dropped == ["ALL", "CAP_SYS_ADMIN"]
+
+
+def test_cli_cap_add_without_capabilities_section(tmp_path):
+    """--cap-add with no capabilities section in the config creates one."""
+    config_file = tmp_path / "sandbox.yaml"
+    config_file.write_text("name: test\nmounts:\n  - target: /tmp\n    type: tmpfs\n", encoding="utf-8")
+
+    config = ConfigLoader().load_with_overrides(_make_run_args([], cap_add=["CAP_NET_BIND_SERVICE"]), path=str(config_file))
+
+    assert config.capabilities.kept == ["CAP_NET_BIND_SERVICE"]
+    assert config.capabilities.dropped == []
 
 
 def test_load_from_dict_uid_gid():
