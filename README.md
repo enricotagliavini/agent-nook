@@ -284,8 +284,6 @@ agent-nook logs -F -n 100
 | `--chdir DIR` | Change working directory in sandbox (overrides config) |
 | `--cap-add CAP` | Add capability (e.g. `CAP_NET_BIND_SERVICE`, repeat for multiple) |
 | `--cap-drop CAP` | Drop capability (e.g. `CAP_SYS_ADMIN`, repeat for multiple) |
-| `--caps CAP` | Additional capability to add (repeat for multiple) |
-| `--drop-caps CAP` | Additional capability to drop (repeat for multiple) |
 | `--unshare NS` | Unshare namespace (e.g. `pid,uts,ipc`, repeat for multiple) |
 | `--bind SRC:DEST` | Bind mount host SRC to sandbox DEST (repeat for multiple) |
 | `--ro-bind SRC:DEST` | Read-only bind mount host SRC to sandbox DEST (repeat for multiple) |

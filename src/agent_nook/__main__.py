@@ -253,8 +253,6 @@ def _build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--no-new-session", action="store_false", dest="new_session", help="Don't create new session (allows TIOCSTI)"
     )
-    run_parser.add_argument("--caps", action="append", default=[], help="Additional capabilities to add (repeat for multiple)")
-    run_parser.add_argument("--drop-caps", action="append", default=[], help="Additional capabilities to drop (repeat for multiple)")
     run_parser.add_argument(
         "--die-with-parent", action="store_true", default=True, help="Kill sandbox child when parent dies (default: on)"
     )
