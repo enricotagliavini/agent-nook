@@ -1,8 +1,8 @@
 """Fixtures for pipx installation tests and XDG configuration setup."""
 
+import atexit
 import contextlib
 import fcntl
-import hashlib
 import os
 import shutil
 import subprocess
@@ -15,17 +15,62 @@ import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 
+# Make the in-tree ``agent_nook`` package importable for a bare
+# ``python -m pytest`` run (and from IDEs), without relying on
+# ``run_tests.sh`` to export ``PYTHONPATH``. Two consumers exist:
+#   * in-process imports (fixtures + unit tests) need ``src`` on ``sys.path``;
+#   * tests that spawn ``python -m agent_nook`` inherit ``os.environ`` (never
+#     ``sys.path``), so ``PYTHONPATH`` must be set in the environment too.
+# Setting both keeps a bare run identical to ``run_tests.sh``, which exports
+# ``PYTHONPATH`` for exactly this reason. The integration tests still run the
+# pipx-installed binary in a subprocess; this only covers the in-process
+# imports and the ``python -m agent_nook`` subprocesses the other tests spawn.
+_SRC = str(REPO / "src")
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
+_existing = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+if _SRC not in _existing:
+    os.environ["PYTHONPATH"] = _SRC + os.pathsep + os.pathsep.join(_existing)
+
+
 # Where the wheel + pipx install are shared across all pytest-xdist workers.
 # ``run_tests.sh`` creates a fresh mktemp tree and exports AGENT_NOOK_SHARED_BUILD
-# (removed on exit); a direct ``pytest`` invocation falls back to a deterministic
-# per-checkout dir under the OS temp dir. The fallback must be deterministic so
-# every xdist worker computes the same path without an env var, and per-checkout
-# (hashed from the repo path) so separate working copies don't collide. The whole
-# tree is throwaway -- pipx/wheel work never touches the real ``~/.local``.
-# ``hashlib`` is used, not the builtin ``hash`` (which is randomized per-process
-# and would not agree across workers).
-_repo_digest = hashlib.md5(str(REPO).encode("utf-8")).hexdigest()[:12]
-_SHARED_DIR = Path(os.environ.get("AGENT_NOOK_SHARED_BUILD") or (Path(tempfile.gettempdir()) / f"agent-nook-tests-{_repo_digest}"))
+# (removed on exit); honor it untouched, since the shell trap owns its cleanup.
+# A direct ``pytest`` invocation (no env var) mints a unique-per-run tree here,
+# publishes it via AGENT_NOOK_TESTS_SHARED so the xdist workers -- separate
+# processes that re-import this module -- inherit it and resolve the same tree,
+# and registers an atexit cleanup so a crash mid-build still leaves nothing
+# behind. The whole tree is throwaway -- pipx/wheel work never touches the real
+# ``~/.local``.
+#
+# Cleanup is an atexit handler registered only by the minting process, NOT a
+# session-scoped autouse fixture: pytest-xdist runs session fixtures in every
+# worker (each worker is its own session), so a fixture teardown would rmtree
+# this shared tree when the first worker finished -- deleting the installed
+# binary out from under the still-running workers. The minting process (the
+# master) exits only after all workers are reaped, so its atexit runs last.
+# Only SIGKILL, which no cleanup mechanism can outrun, can leave it behind.
+def _resolve_shared_dir() -> Path:
+    """Resolve the throwaway wheel/pipx tree shared across all xdist workers.
+
+    Returns the shell-provided ``AGENT_NOOK_SHARED_BUILD`` tree unchanged when
+    set. Otherwise mints a fresh unique-per-run tree under the OS temp dir,
+    exports it via ``AGENT_NOOK_TESTS_SHARED`` (so xdist workers inherit it),
+    and registers an ``atexit`` cleanup so the process never leaves it behind.
+    """
+    shell = os.environ.get("AGENT_NOOK_SHARED_BUILD")
+    if shell:
+        return Path(shell)
+    inherited = os.environ.get("AGENT_NOOK_TESTS_SHARED")
+    if inherited:
+        return Path(inherited)
+    minted = Path(tempfile.mkdtemp(prefix="agent-nook-tests-"))
+    os.environ["AGENT_NOOK_TESTS_SHARED"] = str(minted)
+    atexit.register(lambda: shutil.rmtree(minted, ignore_errors=True))
+    return minted
+
+
+_SHARED_DIR = _resolve_shared_dir()
 
 
 @contextlib.contextmanager
@@ -109,6 +154,24 @@ def _install_pipx_into_shared(wheel_dir: Path) -> None:
         raise AssertionError(f"pipx install failed:\n  stdout: {result.stdout}\n  stderr: {result.stderr}")
 
 
+def _clean_cache_dir(cache_dir: Path) -> None:
+    """Best-effort removal of an isolated OCI cache dir.
+
+    overlayfs remounts its workdir as mode 0000 (internal-only); after
+    bwrap unmounts, that empty but unreadable dir remains, which
+    ``shutil.rmtree`` cannot recurse into (EACCES, reported as ENOTEMPTY).
+    Walk bottom-up and relax perms on anything reachable before the final
+    rmtree so teardown is clean.
+    """
+    for root, dirs, files in os.walk(cache_dir, topdown=False, onerror=lambda exc: None):
+        for name in (*dirs, *files):
+            try:
+                os.chmod(os.path.join(root, name), 0o777)
+            except OSError:
+                pass
+    shutil.rmtree(cache_dir, ignore_errors=True)
+
+
 def _ensure_shared_artifacts() -> None:
     """Build the wheel and install pipx ONCE per run, guarded by a lock.
 
@@ -143,8 +206,13 @@ def built_wheel() -> Path:
 
 
 @pytest.fixture(scope="session")
-def pipx_test_env() -> tuple[Path, Path, dict]:
+def pipx_test_env(xdg_config_dir: Path) -> tuple[Path, Path, dict]:
     """Shared pipx environment, installed once (lock-guarded) in the shared dir.
+
+    Depends on ``xdg_config_dir`` so the isolated ``XDG_CACHE_HOME`` (and the
+    other XDG env vars) are set into ``os.environ`` before the subprocess env
+    is captured below — the installed ``agent-nook`` binary must see the same
+    isolated cache the tests reason about.
 
     Returns ``(pipx_home, pipx_bin, env)`` for every integration test in this
     process. The venv and binary are shared read-only across all workers —
@@ -186,6 +254,12 @@ def xdg_config_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     temp_config_dir = tmp_path_factory.mktemp("xdg_config") / "config"
     temp_state_dir = tmp_path_factory.mktemp("xdg_state") / "state"
     temp_runtime_dir = tmp_path_factory.mktemp("xdg_runtime")
+    # The OCI cache lives outside pytest's tmp_path (a standalone mkdtemp):
+    # bwrap's overlayfs leaves a mode-0000 work dir behind, which
+    # shutil.rmtree cannot recurse into, so letting pytest clean it would
+    # spew "Directory not empty" warnings. We own its lifecycle here and
+    # remove it deterministically in the teardown below.
+    temp_cache_dir = Path(tempfile.mkdtemp(prefix="agent-nook-oci-cache-"))
     # Create the agent-nook subdirectory for config (XDG-compliant)
     agent_nook_config_dir = temp_config_dir / "agent-nook"
     temp_config_dir.mkdir(parents=True, exist_ok=True)
@@ -203,8 +277,18 @@ def xdg_config_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     os.environ["XDG_CONFIG_HOME"] = str(temp_config_dir)
     os.environ["XDG_STATE_HOME"] = str(temp_state_dir)
     os.environ["XDG_RUNTIME_DIR"] = str(temp_runtime_dir)
+    # Isolate the OCI image cache (and anything else honoring XDG_CACHE_HOME)
+    # so integration tests never touch the real ~/.cache and never share a
+    # cache across workers.
+    os.environ["XDG_CACHE_HOME"] = str(temp_cache_dir)
 
-    return agent_nook_config_dir
+    yield agent_nook_config_dir
+
+    # Remove the isolated cache. overlayfs remounts its workdir as mode 0000
+    # (internal-only); after bwrap unmounts that empty but unreadable dir
+    # remains, which shutil.rmtree cannot recurse into. Relax perms on
+    # anything reachable, then rmtree.
+    _clean_cache_dir(temp_cache_dir)
 
 
 @pytest.fixture(scope="session")

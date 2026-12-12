@@ -35,15 +35,18 @@ with a clear message pointing to the root cause.
 
 from __future__ import annotations
 
+import os
 from collections import defaultdict
 from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from agent_nook.config.config import OCI_USER_UNRESOLVED
 from agent_nook.config.config import SandboxConfig
 
 
 if TYPE_CHECKING:
+    from agent_nook.sandbox.oci import ResolvedUser
     from agent_nook.sandbox.secret import SecretsBundle
 
 
@@ -52,7 +55,7 @@ if TYPE_CHECKING:
 _SECRETS_DIR = "/run/secrets"
 
 
-def build_mounts_order(config: SandboxConfig) -> list[list[str]]:
+def build_mounts_order(config: SandboxConfig, quiet: bool = True) -> list[list[str]]:
     """Build a topologically-sorted list of mount arguments for the sandbox.
 
     All mount types are considered together. The result guarantees that
@@ -76,6 +79,8 @@ def build_mounts_order(config: SandboxConfig) -> list[list[str]]:
 
     Args:
         config: The SandboxConfig containing mounts.
+        quiet: When True (the default), keep any OCI pull silent. When False,
+            let skopeo stream its per-blob progress report to the terminal.
 
     Returns:
         A list of lists, where each inner list contains the bwrap arguments
@@ -94,9 +99,9 @@ def build_mounts_order(config: SandboxConfig) -> list[list[str]]:
         target = mount.target or ""
         if target in mount_args:
             # Multiple mounts target the same path — combine their args
-            mount_args[target].extend(mount.build())
+            mount_args[target].extend(mount.build(quiet=quiet))
         else:
-            mount_args[target] = mount.build()
+            mount_args[target] = mount.build(quiet=quiet)
 
     # Second pass: build dependency graph using pre-computed mount_points
     mount_points: set[str] = set(mount_args.keys())
@@ -151,6 +156,98 @@ def build_mounts_order(config: SandboxConfig) -> list[list[str]]:
     return result
 
 
+# Minimal system PATH injected into the sandbox only when it would otherwise
+# run with no PATH at all (see BwrapBuilder.build). Without a PATH, bwrap
+# cannot resolve bare command names, so every command fails. Mirrors the
+# default PATH systemd and container runtimes set when none is defined.
+_DEFAULT_SANDBOX_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def _oci_root_path(mounts) -> str | None:
+    """The image-appropriate PATH for an ``oci`` root mount, or None.
+
+    Reads ``resolved_env_path`` (computed by the builder during mount ordering
+    from the materialized image layout). Only the OCI image itself is inspected,
+    never the surrounding mount chain.
+    """
+    for mount in mounts:
+        if getattr(mount, "type", None) == "oci" and mount.resolved_env_path:
+            return mount.resolved_env_path
+    return None
+
+
+def _oci_interpreter(mounts) -> str | None:
+    """The sandbox entry-point interpreter for an ``oci`` root mount, or None.
+
+    Reads ``resolved_interpreter`` (computed by the builder during mount
+    ordering from the materialized image layout). Returns ``"python3"`` or
+    ``"sh"`` — whichever the image can run — or ``None`` when the image has
+    neither. Only meaningful when the root *is* an OCI image (see
+    ``_has_oci_root``): for a non-OCI root the caller does not consult this.
+    """
+    for mount in mounts:
+        if getattr(mount, "type", None) == "oci" and mount.resolved_interpreter:
+            return mount.resolved_interpreter
+    return None
+
+
+def _oci_resolved_user(mounts) -> ResolvedUser | None:
+    """The image's declared USER as uid/gid for an ``oci`` root mount, or None.
+
+    Reads ``resolved_user`` (computed by the builder during mount ordering from
+    the materialized image layout via :func:`agent_nook.sandbox.oci.resolve_image_user`).
+    Returns ``None`` when no mount is an OCI root or the image declares no user
+    (the builder then defaults to root, ``0:0``). Only the OCI image itself is
+    inspected, never the surrounding mount chain.
+    """
+    for mount in mounts:
+        if getattr(mount, "type", None) == "oci" and mount.resolved_user is not None:
+            return mount.resolved_user
+    return None
+
+
+def _has_oci_root(mounts) -> bool:
+    """Whether any mount declares an ``oci`` root.
+
+    The secrets wrapper must be run through an interpreter the sandbox
+    provides. For an OCI image that interpreter is resolved from the image
+    (``_oci_interpreter``); for a host-filesystem root it is the host's own
+    ``python3``. Detection is by mount ``type``, not by whether the image has
+    an interpreter — an empty image still *is* an OCI root and must raise a
+    clear error rather than silently fall back to a host interpreter.
+    """
+    return any(getattr(m, "type", None) == "oci" for m in mounts)
+
+
+# Host path bind-mounted read-only into an OCI-image root so the sandbox keeps
+# the host's resolver configuration. Container images frequently ship without
+# /etc/resolv.conf, which breaks DNS resolution and therefore all network use
+# inside the sandbox.
+_RESOLV_CONF = "/etc/resolv.conf"
+
+
+def _resolv_conf_bind_source(mounts) -> str | None:
+    """Host source to bind as ``/etc/resolv.conf`` for an OCI-image root, or None.
+
+    Returns None unless an ``oci`` mount targets "/" (the image is the whole
+    root) and no other mount already targets /etc/resolv.conf (an explicit
+    config mount must not be overridden).
+
+    When the host /etc/resolv.conf is a symlink (common on systemd hosts, where
+    it points at e.g. /run/systemd/resolve/stub-resolv.conf), its real target
+    is returned so the sandbox binds the resolved file rather than a link whose
+    target is absent inside it. A regular file is bound as-is.
+    """
+    has_oci_root = any(getattr(m, "type", None) == "oci" and (m.target or "/") == "/" for m in mounts)
+    if not has_oci_root:
+        return None
+    if any(m.target == _RESOLV_CONF for m in mounts):
+        return None
+    if os.path.islink(_RESOLV_CONF):
+        return os.path.realpath(_RESOLV_CONF)
+    return _RESOLV_CONF
+
+
 @dataclass
 class BwrapBuilder:
     """Builds complete bwrap command lines from SandboxConfig.
@@ -196,6 +293,7 @@ class BwrapBuilder:
         socket_mounts: object = None,
         stdio_stub_path: str | None = None,
         secrets: SecretsBundle | None = None,
+        quiet: bool = False,
     ) -> list[str]:
         """Build the complete bwrap command line.
 
@@ -227,6 +325,10 @@ class BwrapBuilder:
                 exposure, the manifest and the ``secrets_env.py`` wrapper are
                 bind-mounted and the wrapper is prepended to the command so
                 the secrets are exported before the real command runs.
+            quiet: When True, let skopeo stream its per-blob OCI pull progress
+                report to the terminal (the run path passes this from the
+                global ``-q``/``--quiet`` flag inverted). When False (the
+                default), keep the pull silent.
 
         Returns:
             A list that can be passed directly to subprocess.run().
@@ -239,19 +341,45 @@ class BwrapBuilder:
         if self._config.new_session:
             args.append("--new-session")
 
-        # Custom uid / gid (bwrap's --uid / --gid). Requires --unshare-user,
-        # which the default config enables. Emitted only when set so the
-        # common case (run as the host user) is unaffected.
-        if self._config.uid is not None:
-            args.extend(["--uid", str(self._config.uid)])
-        if self._config.gid is not None:
-            args.extend(["--gid", str(self._config.gid)])
-
         # Get mounts in topologically sorted order (parents before children)
-        mount_args_list = build_mounts_order(self._config)
+        mount_args_list = build_mounts_order(self._config, quiet=quiet)
 
         for mount_args in mount_args_list:
             args.extend(mount_args)
+
+        # Custom uid / gid (bwrap's --uid / --gid). Requires --unshare-user,
+        # which the default config enables. Emitted once, after materialization,
+        # so an OCI-image root can honor its own declared USER: for the sentinel
+        # the loader substitutes when an OCI root declares no user, substitute
+        # the image's resolved user (or root, 0:0, when the image declares
+        # none). An explicit CLI/config value is never the sentinel and thus
+        # always wins.
+        uid = self._config.uid
+        gid = self._config.gid
+        if OCI_USER_UNRESOLVED in (uid, gid):
+            image_user = _oci_resolved_user(self._config.mounts)
+            if uid == OCI_USER_UNRESOLVED:
+                uid = image_user.uid if image_user is not None else 0
+            if gid == OCI_USER_UNRESOLVED:
+                gid = image_user.gid if image_user is not None else 0
+        if uid is not None:
+            args.extend(["--uid", str(uid)])
+        if gid is not None:
+            args.extend(["--gid", str(gid)])
+
+        # Container images frequently omit /etc/resolv.conf, which breaks DNS
+        # resolution and therefore all network use inside the sandbox. When an
+        # OCI image is the sandbox root ("/"), bind-mount the host's
+        # /etc/resolv.conf read-only so the sandbox inherits the host resolver.
+        # Applied after the root mount (its parent) and after every other mount
+        # so it takes precedence over any broader /etc mount; skipped when
+        # another mount already targets /etc/resolv.conf (an explicit config
+        # mount must not be overridden). A symlinked host file is resolved to
+        # its real target so the sandbox binds a real file, not a link whose
+        # target is absent inside it.
+        resolv_source = _resolv_conf_bind_source(self._config.mounts)
+        if resolv_source is not None:
+            args.extend(["--ro-bind", resolv_source, _RESOLV_CONF])
 
         # Capabilities
         args.extend(self._config.capabilities.build())
@@ -291,6 +419,26 @@ class BwrapBuilder:
         for key, value in self._config.env_vars.items():
             args.extend(["--setenv", key, str(value)])
 
+        # Ensure a PATH exists so bwrap can resolve bare command names. Emitted
+        # after --clearenv/--unsetenv so it survives an explicit env clear. An
+        # explicit PATH via env_vars always wins (set above). An OCI image root
+        # uses conventional container semantics: a minimal PATH matching the
+        # image's own layout (see resolve_root_path), so bare command names
+        # resolve inside the image without inheriting the host PATH. A host
+        # filesystem root keeps the inherited PATH, injecting a default only
+        # when none exists.
+        if "PATH" not in self._config.env_vars:
+            oci_path = _oci_root_path(self._config.mounts)
+            if oci_path is not None:
+                args.extend(["--setenv", "PATH", oci_path])
+            else:
+                unset_parts = self._config.unset_vars.split() if self._config.unset_vars else []
+                path_cleared = any(part.upper() == "ALL" for part in unset_parts) or any(
+                    part.upper() == "PATH" for part in unset_parts
+                )
+                if path_cleared or "PATH" not in os.environ:
+                    args.extend(["--setenv", "PATH", _DEFAULT_SANDBOX_PATH])
+
         # Runtime socket mounts: bind each generated host socket into /run and
         # point STDIO_SOCKET_PATH (or its numbered form) at that path.
         for mount in socket_mounts or []:
@@ -315,11 +463,30 @@ class BwrapBuilder:
 
             # Env exposure is opt-in: when any secret exports a variable, the
             # wrapper reads the manifest and exports each var before exec. The
-            # wrapper ships without the exec bit, so it is run via python3.
+            # wrapper ships without the exec bit, so it is run via an
+            # interpreter the sandbox must provide. For an OCI image root the
+            # interpreter is picked from the image itself: python3 when present
+            # (finer manifest parsing), else a POSIX shell (sh). For a host
+            # filesystem root (ro-bind / /) there is no image to inspect, so we
+            # keep the long-standing contract of using the host's own python3.
+            # When an OCI image has neither python3 nor a shell, secrets cannot
+            # be passed down, so fail with a clear error.
             if secrets.needs_env:
                 args.extend(["--ro-bind", secrets.manifest_host_path, "/run/agent_nook_secrets.env"])
-                args.extend(["--bind", secrets.wrapper_host_path, "/run/secrets_env.py"])
-                command = ["python3", "/run/secrets_env.py", *command]
+                interpreter = _oci_interpreter(self._config.mounts) if _has_oci_root(self._config.mounts) else "python3"
+                if interpreter == "python3":
+                    args.extend(["--bind", secrets.wrapper_host_path, "/run/secrets_env.py"])
+                    command = ["python3", "/run/secrets_env.py", *command]
+                elif interpreter == "sh":
+                    args.extend(["--bind", secrets.shell_wrapper_host_path, "/run/secrets_env.sh"])
+                    command = ["sh", "/run/secrets_env.sh", *command]
+                else:
+                    raise RuntimeError(
+                        "cannot pass secrets into the sandbox: the OCI image root has "
+                        "neither a python3 nor a POSIX shell (/bin/sh) to run the secrets "
+                        "wrapper. Install an interpreter in the image, or drop the "
+                        "env-exposed secrets."
+                    )
 
         # Chdir
         if self._config.chdir:

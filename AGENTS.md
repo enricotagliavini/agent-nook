@@ -23,7 +23,8 @@
 
 ## Testing & Verification (MANDATORY)
 Run after EVERY change:
-- `./run_tests.sh`
+- `./run_tests.sh` — see [`tests/README.md`](tests/README.md) for the full option reference (`--unit-only`, `--integration-only`, `--`, `--target`) and for test structure/conventions.
+  - The suite is self-sufficient: `tests/conftest.py` puts `src/` on the import path and exports `PYTHONPATH`, so a bare `python -m pytest` works too. `./run_tests.sh` is still the canonical entry — it parallelizes with xdist and drives the wheel build + pipx install for the integration phase.
 - `./run_lint.sh` — the canonical lint entry point (mirrors CI). It lints and formats **`src/` only**; use `./run_lint.sh --check` to verify without fixing.
   - Do **NOT** run bare `ruff check`/`ruff format` on the whole repo. `tests/` intentionally follows different conventions (e.g. `subprocess.run` without `check`) and is out of scope — linting it yields ~40 errors and would break CI.
 - Update tests for all behavior changes. Tests are the contract.
@@ -35,6 +36,12 @@ Apply when writing or reviewing tests:
 - **Keep the suite lean.** As code evolves, remove stale/redundant tests (and replace them). Prefer one high-value test over several thin ones. The suite should stay an essential, convenient tool, not a burden.
 - **Be fast; keep synthetic timeouts tiny.** Tests assert behavior, not wall-clock time, and the suite should feel instant (there is no hard cutoff — speed depends on hardware). When a test only needs to *trigger* a timeout reaction, set the timeout as short as the logic allows (~0.01 s) rather than the real value. A test that must observe genuine timing (e.g. a socket that deliberately appears late) cannot always be fast; if so, don't fake it — keep the delay minimal, get a reviewer-approved exception, and document the reason in the test itself.
 - **Isolate from the host environment.** Never read from or write to real system paths (e.g. `/run`, the host's `/run/secrets`) or depend on the host filesystem's current state — tests fail spuriously when the host mounts those locations differently (e.g. a shared `/run` that already contains `agent_nook_secrets.env`). Prefer `tmp_path`/`monkeypatch` and dedicated temp paths. When a test legitimately exercises a fixed production path under a system dir (e.g. the wrapper's `/run/agent_nook_secrets.env` default), run the child process under bubblewrap with a fresh tmpfs so that system dir is clean and isolated — never touch the host's real path. See `test_manifest_default_path_used_when_no_env` in `tests/sandbox/test_secrets_env.py` for the pattern (`bwrap --ro-bind / / --tmpfs /run ...`); skip the test when `bwrap` is absent. Do not change production code to accommodate a test — the test must adapt to the code.
+
+## Overlay Workdir Cleanup (pytest)
+- **Gotcha:** bubblewrap's overlayfs remounts its internal `work` subdir as mode `0000` (internal-only). After bwrap unmounts, that empty-but-unreadable dir survives, and `shutil.rmtree` (pytest's tmp-path cleanup) cannot recurse into it → `PytestWarning: (rm_rf) error removing ... OSError: [Errno 39] Directory not empty`.
+- **When it fires:** only on leftover dirs from a run that failed or was interrupted *before* cleanup finished. A clean run leaves nothing and never warns. So the fix is *guaranteed* cleanup, not a warning suppression.
+- **Pattern:** own teardown via `contextlib.contextmanager` + `try/finally` (runs even on assertion failure/interruption). Before teardown, walk the overlay dir bottom-up, `chmod 0o777` everything reachable, then `shutil.rmtree(..., ignore_errors=True)`. See `_chmod_remove` / `_remove_overlay_workdirs` in `tests/integration/test_cli.py`, and `_clean_cache_dir` in `tests/conftest.py` for the same idea at the session level.
+- **Do NOT:** try to chmod the `work` dir itself (still mode 000 while the overlay is mounted), or `os.chmod` the root — `rmtree` needs to descend, and a mode-000 root blocks traversal.
 
 ## Linting (Ruff)
 - **Tool**: Ruff only. Line length: 135.

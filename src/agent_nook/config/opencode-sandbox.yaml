@@ -18,7 +18,7 @@ name: "opencode-nook"
 # These provide private writable space within the sandbox.
 # The sandbox is a fresh container — these tmpfs mounts are the
 # only writable locations by default.
-# Mount type: tmpfs [size] → --tmpfs <target> [SIZE]
+# Mount type: tmpfs [size] → --size <SIZE> --tmpfs <target>
 #
 # /home    → User home directories (each agent gets a private /home)
 # /tmp     → Temporary files, cache, intermediate outputs
@@ -316,7 +316,10 @@ new_session: true
 # Optional uid/gid override for the sandbox process. Requires the user
 # namespace (--unshare-user, enabled by default above). When set, the
 # sandboxed process runs as this uid/gid instead of the host user.
-# Both are optional; omit them to run as the host user.
+# Both are optional. For an oci image root (the whole sandbox root) they
+# default to the image's declared USER (root, 0:0, when the image declares
+# none); for a host/bind root they default to unset, i.e. run as the host
+# user.
 #   uid: 1000
 #   gid: 1000
 hostname: "agent-sandbox"
