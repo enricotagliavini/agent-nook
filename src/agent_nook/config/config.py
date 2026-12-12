@@ -186,6 +186,10 @@ class Mount:
               Used as the read-only lower layer of an overlay, so the sandbox
               root is a materialized image with a writable overlay on top.
               Only meaningful for `oci` mounts. Default: None.
+        name: Folder name for the cached image, the equivalent of
+              ``agent-nook image pull --name``. When unset, it is inferred
+              from ``image`` (its sanitized reference, with the registry host
+              stripped). Only meaningful for `oci` mounts. Default: None.
         platform: OCI platform selector (e.g. `"linux/amd64"`) for `oci`
               mounts. Optional; when unset, skopeo uses the host platform.
               Only meaningful for `oci` mounts. Default: None.
@@ -221,6 +225,7 @@ class Mount:
     overlay_src: list[str] = field(default_factory=list)
     workdir: str | None = field(default=None, repr=False)
     image: str | None = field(default=None, repr=False)
+    name: str | None = field(default=None, repr=False)
     platform: str | None = field(default=None, repr=False)
     pull: str | None = field(default=None, repr=False)
     persist: bool = True
@@ -472,6 +477,9 @@ class Mount:
 
         Validation performed:
           - ``image`` is required (the OCI reference, e.g. ``"ubuntu:24.04"``).
+          - ``name`` (optional) sets the cached image's folder name (the
+            equivalent of ``--name``); when unset, it is inferred from
+            ``image`` (its sanitized reference, registry host excluded).
           - ``target`` defaults to ``/`` (an OCI image is the whole root); a
             non-empty string is accepted as-is.
           - ``pull`` (optional) must be ``never`` or ``newer``.
@@ -491,6 +499,8 @@ class Mount:
         """
         if self.image is None:
             raise ValueError("oci mount requires a non-empty 'image' (the OCI image reference, e.g. 'ubuntu:24.04')")
+        if self.name is not None and (not isinstance(self.name, str) or not self.name):
+            raise ValueError("oci mount 'name' must be a non-empty string")
         # An OCI image is the whole root, so the mount target defaults to "/".
         # A different (non-empty) target is allowed rather than rejected.
         if self.target is not None and (not isinstance(self.target, str) or not self.target):

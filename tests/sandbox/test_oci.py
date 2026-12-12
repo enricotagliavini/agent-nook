@@ -265,12 +265,62 @@ def test_pull_to_layout_non_quiet_failure_reports_exit_code(monkeypatch):
         ("ubuntu:24.04", "ubuntu_24_04"),
         ("docker://alpine:3.19", "alpine_3_19"),
         ("oci:/path/to/layout", "path_to_layout"),
-        ("ghcr.io/foo/bar:1.2.3", "ghcr_io_foo_bar_1_2_3"),
+        ("ghcr.io/foo/bar:1.2.3", "foo_bar_1_2_3"),
+        ("docker://registry.fedoraproject.org/fedora:45", "fedora_45"),
     ],
 )
 def test_sanitize_ref(reference, expected):
-    """The reference is turned into a stable, filesystem-safe directory name."""
+    """The reference is turned into a stable, filesystem-safe directory name,
+    with the docker-style registry host stripped so the name reflects the
+    image, not the registry."""
     assert oci._sanitize_ref(reference) == expected
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# _ref_identity
+# ───────────────────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize(
+    "reference,expected",
+    [
+        ("docker://alpine:3.19", "alpine:3.19"),
+        ("alpine:3.19", "alpine:3.19"),
+        ("docker://registry.example.com/foo/bar:1", "registry.example.com/foo/bar:1"),
+        ("oci:/path/to/layout", "/path/to/layout"),
+        ("file:/path/to/layout", "/path/to/layout"),
+    ],
+)
+def test_ref_identity(reference, expected):
+    """The transport prefix is stripped so docker-style references with and
+    without the ``docker://`` prefix compare as the same image."""
+    assert oci._ref_identity(reference) == expected
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# _enforce_no_conflict
+# ───────────────────────────────────────────────────────────────────────────────
+def test_enforce_no_conflict_same_reference_is_update(tmp_path):
+    """A folder already holding the same image (by reference) is an update."""
+    image_dir = tmp_path / "fedora_45"
+    oci._write_meta(image_dir, "docker://registry.fedoraproject.org/fedora:45", "sha256:abc", "linux/amd64")
+    # Same image, written without the docker:// prefix — normalized to equal.
+    oci._enforce_no_conflict(image_dir, "registry.fedoraproject.org/fedora:45", "fedora_45")
+
+
+def test_enforce_no_conflict_different_reference_errors(tmp_path):
+    """A folder already holding a *different* image is rejected with a clean
+    message pointing at ``agent-nook image rm``."""
+    image_dir = tmp_path / "fedora_45"
+    oci._write_meta(image_dir, "docker://registry.fedoraproject.org/fedora:45", "sha256:abc", "linux/amd64")
+    with pytest.raises(oci.OCIError, match="an image named 'fedora_45' already exists"):
+        oci._enforce_no_conflict(image_dir, "docker://alpine:3.19", "fedora_45")
+
+
+def test_enforce_no_conflict_empty_folder_is_safe(tmp_path):
+    """An empty/orphan folder (no usable meta) is safe to overwrite."""
+    image_dir = tmp_path / "fedora_45"
+    image_dir.mkdir(parents=True)
+    # No meta.json present — must not raise.
+    oci._enforce_no_conflict(image_dir, "docker://alpine:3.19", "fedora_45")
 
 
 # ───────────────────────────────────────────────────────────────────────────────
@@ -809,6 +859,28 @@ def test_resolve_image_target_folder_without_meta_falls_back_to_target(tmp_path)
     assert platform is None
 
 
+def test_resolve_image_target_with_name_uses_named_folder(tmp_path):
+    """A named target resolves to ``<cache>/oci/<sanitized-name>`` and enforces
+    that it holds the given image (an update, not a conflict)."""
+    folder = tmp_path / "oci" / "fedora_45"
+    oci._write_meta(folder, "docker://registry.fedoraproject.org/fedora:45", "sha256:abc", "linux/amd64")
+
+    reference, image_dir, platform = oci._resolve_image_target(tmp_path, "registry.fedoraproject.org/fedora:45", name="fedora_45")
+
+    assert reference == "registry.fedoraproject.org/fedora:45"
+    assert image_dir == folder
+    assert platform == "linux/amd64"
+
+
+def test_resolve_image_target_with_name_conflicts(tmp_path):
+    """A named target whose folder holds a different image raises."""
+    folder = tmp_path / "oci" / "fedora_45"
+    oci._write_meta(folder, "docker://registry.fedoraproject.org/fedora:45", "sha256:abc", "linux/amd64")
+
+    with pytest.raises(oci.OCIError, match="already exists"):
+        oci._resolve_image_target(tmp_path, "docker://alpine:3.19", name="fedora_45")
+
+
 # ───────────────────────────────────────────────────────────────────────────────
 # pull_image
 # ───────────────────────────────────────────────────────────────────────────────
@@ -869,6 +941,50 @@ def test_pull_image_newer_uncached_pulls(tmp_path, monkeypatch):
 
     assert result.action == "pulled"
     assert result.digest == "sha256:new"
+
+
+def test_pull_image_same_reference_reused_as_update(tmp_path, monkeypatch):
+    """Re-pulling the same image (by reference) into its folder is an update."""
+    image_dir = tmp_path / "oci" / "fedora_45"
+    (image_dir / "lower").mkdir(parents=True)
+    oci._write_meta(image_dir, "docker://registry.fedoraproject.org/fedora:45", "sha256:old", None)
+    monkeypatch.setattr(oci.subprocess, "run", _fake_run(stdout="sha256:new\n"))
+    monkeypatch.setattr(oci, "_pull_and_extract", _publishing_pull_factory(tmp_path))
+
+    # Same image written without the docker:// prefix.
+    result = oci.pull_image("registry.fedoraproject.org/fedora:45", cache_dir=str(tmp_path), policy="newer")
+
+    assert result.action == "pulled"
+    assert result.digest == "sha256:new"
+
+
+def test_pull_image_same_reference_reused_as_update_by_name(tmp_path, monkeypatch):
+    """Re-pulling the same image with --name into its named folder is an update."""
+    image_dir = tmp_path / "oci" / "fedora_45"
+    (image_dir / "lower").mkdir(parents=True)
+    oci._write_meta(image_dir, "docker://registry.fedoraproject.org/fedora:45", "sha256:old", None)
+    monkeypatch.setattr(oci.subprocess, "run", _fake_run(stdout="sha256:new\n"))
+    monkeypatch.setattr(oci, "_pull_and_extract", _publishing_pull_factory(tmp_path))
+
+    result = oci.pull_image(
+        "docker://registry.fedoraproject.org/fedora:45", name="fedora_45", cache_dir=str(tmp_path), policy="newer"
+    )
+
+    assert result.action == "pulled"
+    assert result.digest == "sha256:new"
+
+
+def test_pull_image_different_reference_into_existing_folder_errors(tmp_path):
+    """Pulling a *different* image into an already-populated folder is rejected
+    with a clean OCIError. The occupied folder is the pulled image's sanitized
+    name; it holds a different image's meta."""
+    image_dir = tmp_path / "oci" / "fedora_45"
+    oci._write_meta(image_dir, "docker://alpine:3.19", "sha256:abc", None)
+
+    with pytest.raises(oci.OCIError, match="an image named 'fedora_45' already exists"):
+        oci.pull_image(
+            "docker://registry.fedoraproject.org/fedora:45", cache_dir=str(tmp_path), policy="newer"
+        )
 
 
 def test_pull_image_always_pulls_even_when_current(tmp_path, monkeypatch):

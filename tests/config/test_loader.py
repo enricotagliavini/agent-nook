@@ -1077,6 +1077,14 @@ def test_load_from_dict_oci_fields_rejected_on_other_types():
         ConfigLoader().load_from_dict(
             {"name": "test", "mounts": [{"target": "/data", "type": "bind", "reset": True}]}
         )
+    with pytest.raises(ConfigValidationError, match="only valid for 'oci'"):
+        ConfigLoader().load_from_dict(
+            {"name": "test", "mounts": [{"target": "/data", "type": "bind", "name": "cache"}]}
+        )
+    with pytest.raises(ConfigValidationError, match="only valid for 'oci'"):
+        ConfigLoader().load_from_dict(
+            {"name": "test", "mounts": [{"target": "/data", "type": "bind", "platform": "linux/amd64"}]}
+        )
 
 
 def test_load_from_dict_oci_upper_rejected():

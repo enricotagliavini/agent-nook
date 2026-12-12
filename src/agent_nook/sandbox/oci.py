@@ -179,15 +179,38 @@ def _sanitize_name(name: str) -> str:
 def _sanitize_ref(reference: str) -> str:
     """Turn an OCI reference into a filesystem-safe directory name.
 
-    Strips the transport prefix (``docker://``, ``oci:``, ``file:``) then applies
-    the same fs-safety transform as :func:`_sanitize_name`.
+    Strips the transport prefix (``docker://``, ``oci:``, ``file:``) and, for
+    docker-style references, the registry host (the first ``/``-separated
+    component) — so ``docker://registry.fedoraproject.org/fedora:45`` becomes
+    ``fedora_45`` rather than ``registry_fedoraproject_org_fedora_45``. Then
+    applies the same fs-safety transform as :func:`_sanitize_name`.
+    """
+    ref = reference
+    is_docker = True
+    for prefix in ("docker://", "oci:", "file:"):
+        if ref.startswith(prefix):
+            ref = ref[len(prefix) :]
+            is_docker = prefix == "docker://"
+            break
+    if is_docker and "/" in ref:
+        ref = ref.split("/", 1)[1]
+    return _sanitize_name(ref)
+
+
+def _ref_identity(reference: str) -> str:
+    """Normalize a reference for identity comparison (strip the transport prefix).
+
+    ``docker://registry.example.com/foo:1`` and ``registry.example.com/foo:1``
+    are the same image, so the transport prefix is removed before comparing.
+    This is how :func:`_enforce_no_conflict` tells a same-image re-pull (an
+    allowed update) apart from a pull of a different image into an occupied
+    folder.
     """
     ref = reference
     for prefix in ("docker://", "oci:", "file:"):
         if ref.startswith(prefix):
-            ref = ref[len(prefix) :]
-            break
-    return _sanitize_name(ref)
+            return ref[len(prefix) :]
+    return ref
 
 
 def _image_dir(cache: Path, reference: str) -> Path:
@@ -195,17 +218,29 @@ def _image_dir(cache: Path, reference: str) -> Path:
     return cache / "oci" / _sanitize_ref(reference)
 
 
-def _resolve_image_target(cache: Path, target: str) -> tuple[str, Path, str | None]:
-    """Resolve a ``--oci-image`` / ``rm`` target to ``(reference, image_dir, platform)``.
+def _resolve_image_target(
+    cache: Path, target: str, *, name: str | None = None
+) -> tuple[str, Path, str | None]:
+    """Resolve a ``--oci-image`` / ``rm`` / ``image pull`` target to
+    ``(reference, image_dir, platform)``.
 
-    Name-first: if ``<cache>/oci/<target>`` already exists as an image folder,
-    return the image's **stored** ``meta.reference`` (the real registry URI — a
-    bare folder name is not a valid registry reference, so the digest check must
-    run against it), that folder, and the stored platform. ``stored_reference``
-    falls back to ``target`` when the folder has no usable meta. Otherwise treat
-    ``target`` as a URI and return ``(target, <cache>/oci/<sanitized-target>,
-    None)``.
+    When ``name`` is given, the image lives in ``<cache>/oci/<sanitized-name>``;
+    that folder must be empty or already hold *this* image (an update) — pulling
+    a different image into it is rejected (see :func:`_enforce_no_conflict`).
+
+    Otherwise name-first: if ``<cache>/oci/<target>`` already exists as an image
+    folder, return the image's **stored** ``meta.reference`` (the real registry
+    URI — a bare folder name is not a valid registry reference, so the digest
+    check must run against it), that folder, and the stored platform.
+    ``stored_reference`` falls back to ``target`` when the folder has no usable
+    meta. Otherwise treat ``target`` as a URI and return ``(target,
+    <cache>/oci/<sanitized-target>, None)``.
     """
+    if name:
+        image_dir = cache / "oci" / _sanitize_name(name)
+        _enforce_no_conflict(image_dir, target, _sanitize_name(name))
+        meta = _read_meta(image_dir)
+        return target, image_dir, (meta or {}).get("platform")
     folder = cache / "oci" / target
     if folder.is_dir():
         meta = _read_meta(folder)
@@ -244,6 +279,29 @@ def _write_meta(image_dir: Path, reference: str, digest: str, platform: str | No
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     Path(image_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+
+
+def _enforce_no_conflict(image_dir: Path, reference: str, name: str) -> None:
+    """Raise :class:`OCIError` if ``image_dir`` already holds a *different* image.
+
+    A matching re-pull (stored reference equals ``reference`` after stripping
+    the transport prefix) is an allowed update; a pull into a folder owned by
+    another image is rejected with a clean message pointing at
+    ``agent-nook image rm``. An empty/orphan folder (no usable ``meta.json``)
+    is safe to overwrite.
+    """
+    meta = _read_meta(image_dir)
+    if meta is None:
+        return
+    stored = meta.get("reference")
+    if stored is not None and _ref_identity(stored) == _ref_identity(reference):
+        return
+    raise OCIError(
+        f"an image named {name!r} already exists"
+        + (f" (from {stored!r})" if stored else "")
+        + "; pull the same image again to update it, or remove it first "
+        f"with 'agent-nook image rm {name}'"
+    )
 
 
 # ───────────────────────────────────────────────────────────────────────────────
@@ -687,8 +745,9 @@ def materialize(
 
     This is a thin Mount-facing wrapper: it resolves the image target
     (name-first, so ``run --oci-image <name>`` reuses a pulled image by rewriting
-    the folder name to its stored URI for the digest check), then delegates the
-    policy-aware pull/extract to :func:`_materialize_core`.
+    the folder name to its stored URI for the digest check; a ``name`` on the
+    mount fixes the cached folder instead of inferring it from ``image``), then
+    delegates the policy-aware pull/extract to :func:`_materialize_core`.
 
     Policy-aware (podman ``--pull`` style); see :func:`_materialize_core` for the
     per-policy semantics. ``never`` (default): never contact the registry; error
@@ -718,12 +777,13 @@ def materialize(
 
     Raises:
         OCIError: If the image cannot be pulled, extracted, or published, or if
-            ``never`` is requested for an uncached image.
+            ``never`` is requested for an uncached image, or if a ``name`` is
+            set and the cached folder already holds a different image.
         DigestLookupError: If ``newer`` is requested, the network is down, and
             no cached digest exists.
     """
     cache = _cache_dir(cache_dir)
-    reference, image_dir, stored_platform = _resolve_image_target(cache, mount.image)
+    reference, image_dir, stored_platform = _resolve_image_target(cache, mount.image, name=mount.name)
     # A named-image reuse (folder exists) was materialized against the stored
     # platform; a URI target uses the mount's requested platform.
     platform = stored_platform if stored_platform is not None else mount.platform
@@ -1189,13 +1249,17 @@ def pull_image(
         A :class:`PullResult` with ``action`` == ``"pulled"`` or ``"up-to-date"``.
 
     Raises:
-        OCIError: On an invalid policy, or an offline-with-uncached pull.
+        OCIError: On an invalid policy, an offline-with-uncached pull, or an
+            attempt to pull a *different* image into an already-populated
+            folder (the folder already holds another image). A same-image
+            re-pull is an allowed update.
     """
     cache = _cache_dir(cache_dir)
     if policy not in ("never", "newer", "always"):
         raise OCIError(f"invalid pull policy: {policy!r} (expected one of never, newer, always)")
     target_name = _sanitize_name(name) if name else _sanitize_ref(reference)
     image_dir = cache / "oci" / target_name
+    _enforce_no_conflict(image_dir, reference, target_name)
     pulled = _materialize_core(
         reference, image_dir, policy=policy, platform=platform, reset=True if reset is None else reset, quiet=quiet
     )

@@ -763,6 +763,10 @@ class ConfigLoader:
                 image = mount.get("image")
                 if not isinstance(image, str) or not image:
                     raise ConfigValidationError(f"mount[{i}]: 'image' must be a non-empty string")
+                if "name" in mount:
+                    name = mount["name"]
+                    if not isinstance(name, str) or not name:
+                        raise ConfigValidationError(f"mount[{i}]: 'name' must be a non-empty string")
                 if "platform" in mount:
                     platform = mount["platform"]
                     if not isinstance(platform, str) or not platform:
@@ -785,7 +789,7 @@ class ConfigLoader:
                     )
             else:
                 # OCI fields are not valid for other mount types.
-                for key in ("image", "platform", "pull", "persist", "reset"):
+                for key in ("image", "platform", "pull", "persist", "reset", "name"):
                     if key in mount:
                         raise ConfigValidationError(f"mount[{i}]: '{key}' is only valid for 'oci' mounts, got type '{mount_type}'")
 
