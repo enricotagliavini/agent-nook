@@ -25,9 +25,6 @@ from pathlib import Path
 
 import pytest
 
-
-sys.path.insert(0, "src")
-
 from agent_nook.config.config import OrchestrationEntry
 from agent_nook.config.loader import ConfigLoader
 from agent_nook.orchestrator import Orchestrator

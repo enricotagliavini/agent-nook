@@ -3,13 +3,9 @@
 import logging
 import os
 import re
-import sys
 from pathlib import Path
 
 import pytest
-
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from agent_nook.utils.logger import SandboxFormatter
 from agent_nook.utils.logger import get_log_directory
@@ -21,8 +17,10 @@ from agent_nook.utils.logger import set_sandbox_name
 LINE_RE = r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}"
 
 
-def _record(name: str = "agent_nook", message: str = "hello") -> logging.LogRecord:
-    return logging.LogRecord(name, logging.INFO, __file__, 1, message, None, None)
+def _record(
+    name: str = "agent_nook", message: str = "hello", level: int = logging.INFO
+) -> logging.LogRecord:
+    return logging.LogRecord(name, level, __file__, 1, message, None, None)
 
 
 @pytest.fixture
@@ -81,6 +79,60 @@ def test_format_is_stable_when_record_formatted_twice():
 
     assert first == second
     assert re.search(r" - agent_nook\[mybox\] - INFO - hello$", first)
+
+
+def test_console_formatter_clean_for_info():
+    """On the console (full=False), INFO renders as a plain message, no prefix."""
+    formatter = SandboxFormatter(full=False)
+    assert formatter.format(_record(message="No images cached.")) == "No images cached."
+
+
+def test_console_formatter_clean_for_debug():
+    """On the console, DEBUG also renders as a plain message."""
+    formatter = SandboxFormatter(full=False)
+    assert formatter.format(_record(level=logging.DEBUG, message="dbg")) == "dbg"
+
+
+def test_console_formatter_full_for_warning():
+    """On the console, WARNING keeps the full prefix (date, name, level)."""
+    formatter = SandboxFormatter(full=False)
+    line = formatter.format(_record(level=logging.WARNING, message="boom"))
+    assert re.fullmatch(rf"{LINE_RE} - agent_nook - WARNING - boom", line)
+
+
+def test_console_formatter_full_for_error():
+    """On the console, ERROR keeps the full prefix too."""
+    formatter = SandboxFormatter(full=False)
+    line = formatter.format(_record(level=logging.ERROR, message="kaboom"))
+    assert re.fullmatch(rf"{LINE_RE} - agent_nook - ERROR - kaboom", line)
+
+
+def test_file_formatter_always_full_for_info():
+    """The file formatter (full=True) keeps the full prefix even for INFO."""
+    formatter = SandboxFormatter(full=True)
+    line = formatter.format(_record(message="No images cached."))
+    assert re.fullmatch(rf"{LINE_RE} - agent_nook - INFO - No images cached.", line)
+
+
+def test_console_clean_info_full_warning_end_to_end(isolated_agent_nook_logger, capsys):
+    """End-to-end: INFO is a plain message, WARNING is full, on the console.
+
+    Reproduces the reported ``agent-nook image list`` output: a bare
+    ``No images cached.`` rather than the full dated/level-prefixed line,
+    while a warning still carries the date and level.
+    """
+    logger = main_logger(level="INFO")
+    logger.info("No images cached.")
+    logger.warning("something went wrong")
+
+    out = capsys.readouterr().out
+    assert "No images cached." in out
+    assert "something went wrong" in out
+
+    info_line = next(l for l in out.splitlines() if l == "No images cached.")
+    warn_line = next(l for l in out.splitlines() if "something went wrong" in l)
+    assert not re.match(LINE_RE, info_line)  # clean: no date prefix
+    assert re.match(LINE_RE, warn_line)  # full: date prefix
 
 
 def test_set_sandbox_name_tags_lines_and_keeps_log_file(isolated_agent_nook_logger, tmp_path):

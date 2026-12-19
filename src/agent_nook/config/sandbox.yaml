@@ -16,7 +16,7 @@ name: "agent-sandbox"
 # These provide private writable space within the sandbox.
 # The sandbox is a fresh container — these tmpfs mounts are the
 # only writable locations by default.
-# Mount type: tmpfs [size] → --tmpfs <target> [SIZE]
+# Mount type: tmpfs [size] → --size <SIZE> --tmpfs <target>
 #
 # /home    → User home directories (each agent gets a private /home)
 # /tmp     → Temporary files, cache, intermediate outputs
@@ -170,6 +170,53 @@ mounts:
   #   overlay-src:
   #     - /data/lower1
 
+  # --- Mount type: oci → --overlay-src MERGED --overlay UPPER WORK / ---
+  # Use an OCI image as the read-only root, with a writable overlay on top.
+  # agent-nook materializes the image (skopeo → tarfile merge, with whiteout
+  # handling) into the cache, then emits an overlay mount so writes go to a
+  # writable layer and the original image is never touched. `workdir` must be
+  # on the same filesystem as `upper`.
+  #
+  # skopeo is a required system binary (like bubblewrap) for OCI mounts: install
+  # it via `dnf install skopeo`, `apt install skopeo` or `pip install skopeo-bin`.
+  #
+  #   image:      required. OCI reference, e.g. "docker://alpine:3.19",
+  #               "ubuntu:24.04" (docker:// implied) or "oci:/path/to/layout".
+  #   pull:       optional. "never" (default: never contact the registry,
+  #               error if uncached) or "newer" (auto-pull when the digest
+  #               changed since the last materialization).
+  #   persist:    optional. true (default) → persistent overlay (writes survive
+  #               across runs, discarded only when the image digest changes);
+  #               false → transient tmpfs overlay (writes discarded on exit).
+  #   reset:      optional. true (default) → wipe the persistent overlay
+  #               (upper/ and work/) before each run, starting fresh from the
+  #               cached image every time — like starting a container; false →
+  #               carry the overlay over between runs for long activities. When
+  #               carrying over, also set pull: never, because a re-pull (a
+  #               changed digest) always discards upper/.
+  #   platform:   optional. OCI platform, e.g. "linux/amd64" (default: host).
+  #
+  # An OCI image is the whole sandbox root, so there is only one: an `oci`
+  # mount wins over a config `ro-bind / /`, and a CLI `--oci-image` wins over
+  # any "/" mount in the config file (the other "/" mount is discarded).
+  #
+  # - image: ubuntu:24.04
+  #   type: oci
+  #   pull: newer
+  #   persist: true
+  #   platform: linux/amd64
+  #
+  # (reset defaults to true — wipe the overlay every run. Set reset: false to
+  # carry it over for long activities, and pull: never so an image update does
+  # not discard upper/.)
+  #
+  # `target` is optional and defaults to "/" (the image is the whole root).
+  #
+  # The persistent overlay upper/work dirs live under the cache (see below);
+  # they are managed by agent-nook and are NOT set here.
+  #
+  # The cache lives under $XDG_CACHE_HOME/agent-nook (default ~/.cache/agent-nook).
+
 # Capabilities
 #
 # Default: drop ALL capabilities, keep none.
@@ -241,7 +288,10 @@ hostname: "agent-sandbox"
 # Optional uid/gid override for the sandbox process. Requires the user
 # namespace (--unshare-user, enabled by default above). When set, the
 # sandboxed process runs as this uid/gid instead of the host user.
-# Both are optional; omit them to run as the host user.
+# Both are optional. For an oci image root (the whole sandbox root) they
+# default to the image's declared USER (root, 0:0, when the image declares
+# none); for a host/bind root they default to unset, i.e. run as the host
+# user.
 #   uid: 1000
 #   gid: 1000
 

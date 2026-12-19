@@ -10,10 +10,14 @@ Secret values are never passed on the command line (``--setenv``) or exported
 as host environment variables, so they do not appear in ``ps`` or the logs.
 
 For a secret with an ``env_var`` set, the value is also exported inside the
-sandbox: the wrapper (``secrets_env.py``) reads the value from the bind-mounted
-file at start. The manifest (``secrets.env``) maps each env variable name to
-its in-sandbox target path; it is only written when at least one secret opt-in
-exposes an env var.
+sandbox: a wrapper reads the value from the bind-mounted file at start. The
+manifest (``secrets.env``) maps each env variable name to its in-sandbox target
+path; it is only written when at least one secret opt-in exposes an env var.
+
+The wrapper is chosen per image: ``secrets_env.py`` (run via ``python3``) when
+the OCI image root has a ``python3`` binary, otherwise ``secrets_env.sh`` (a
+POSIX shell wrapper, run via ``sh``) when it has a shell. When the image has
+neither, the builder raises a clear error — secrets cannot be passed down.
 
 This module runs in the executor (``BwrapSandbox.run``), just before the bwrap
 command is built, and returns a :class:`SecretsBundle` the caller binds and
@@ -52,6 +56,17 @@ def _secrets_env_host_path() -> str:
     never has).
     """
     return str(Path(__file__).resolve().parent.parent / "secrets_env.py")
+
+
+def _secrets_env_sh_host_path() -> str:
+    """Absolute host path to the bundled POSIX-shell secrets wrapper.
+
+    The fallback used when the OCI image root has no ``python3``. Ships
+    alongside this module in the installed package and is bind-mounted into the
+    sandbox at ``/run/secrets_env.sh`` so the sandboxed command can run it
+    without knowing where agent-nook was installed.
+    """
+    return str(Path(__file__).resolve().parent.parent / "secrets_env.sh")
 
 
 def _base_dir() -> str:
@@ -167,13 +182,18 @@ class SecretsBundle:
             secret opts in to env exposure.
         wrapper_host_path: Absolute host path to the bundled wrapper
             (``secrets_env.py``), or ``None`` when no secret opts in to env
-            exposure.
+            exposure. Only bound when the image root has a ``python3``.
+        shell_wrapper_host_path: Absolute host path to the POSIX-shell fallback
+            wrapper (``secrets_env.sh``), or ``None`` when no secret opts in to
+            env exposure. Only bound when the image root has no ``python3`` but
+            has a shell.
     """
 
     temp_dir: str | None
     mounts: list[SecretMount]
     manifest_host_path: str | None
     wrapper_host_path: str | None
+    shell_wrapper_host_path: str | None = None
 
     @property
     def needs_env(self) -> bool:
@@ -208,7 +228,7 @@ def prepare_secrets(config_secrets: list[Secret]) -> SecretsBundle:
             exits non-zero.
     """
     if not config_secrets:
-        return SecretsBundle(temp_dir=None, mounts=[], manifest_host_path=None, wrapper_host_path=None)
+        return SecretsBundle(temp_dir=None, mounts=[], manifest_host_path=None, wrapper_host_path=None, shell_wrapper_host_path=None)
 
     temp_dir = tempfile.mkdtemp(prefix="agent-nook-secrets-", dir=_base_dir())
     with contextlib.suppress(OSError):
@@ -233,14 +253,25 @@ def prepare_secrets(config_secrets: list[Secret]) -> SecretsBundle:
 
         manifest_host_path = None
         wrapper_host_path = None
+        shell_wrapper_host_path = None
         if manifest_lines:
             manifest_host_path = os.path.join(temp_dir, _MANIFEST_NAME)
             _write_file(manifest_host_path, ("\n".join(manifest_lines) + "\n").encode(), 0o600)
+            # Both wrappers ship in the package; the builder binds the one the
+            # image can run (see BwrapBuilder). Both paths are prepared here so
+            # the builder can pick without another materialization.
             wrapper_host_path = _secrets_env_host_path()
+            shell_wrapper_host_path = _secrets_env_sh_host_path()
     except BaseException:
         # Clean up the partial temp dir before re-raising, so a failed
         # materialize never leaves secret bytes on disk.
         _chmod_remove(temp_dir)
         raise
 
-    return SecretsBundle(temp_dir=temp_dir, mounts=mounts, manifest_host_path=manifest_host_path, wrapper_host_path=wrapper_host_path)
+    return SecretsBundle(
+        temp_dir=temp_dir,
+        mounts=mounts,
+        manifest_host_path=manifest_host_path,
+        wrapper_host_path=wrapper_host_path,
+        shell_wrapper_host_path=shell_wrapper_host_path,
+    )

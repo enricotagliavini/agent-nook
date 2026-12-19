@@ -18,6 +18,7 @@ import yaml
 
 
 try:
+    from agent_nook.config.config import OCI_USER_UNRESOLVED
     from agent_nook.config.config import CapabilitySet
     from agent_nook.config.config import ConfigValidationError
     from agent_nook.config.config import Mount
@@ -26,6 +27,7 @@ try:
     from agent_nook.config.config import SandboxConfig
     from agent_nook.config.config import Secret
 except ImportError:
+    from ..config.config import OCI_USER_UNRESOLVED
     from ..config.config import CapabilitySet
     from ..config.config import ConfigValidationError
     from ..config.config import Mount
@@ -159,6 +161,7 @@ class ConfigLoader:
             "overlay",
             "ro-overlay",
             "tmp-overlay",
+            "oci",
         }
     )
     # Types that carry a host source. Only these accept `create-source`/
@@ -326,16 +329,45 @@ class ConfigLoader:
                     f"{len(pending_srcs)} --overlay-src value(s) have no following --overlay/--ro-overlay/--tmp-overlay to attach to"
                 )
 
-        # Override capabilities with --cap-add / --cap-drop
+        # OCI root mount from --oci-image REF. REF is the OCI reference
+        # (docker://, oci:, or file:). Emitted as a raw dict so _parse_mounts
+        # validates it through the same pipeline as a config-file entry. An
+        # OCI image is the whole sandbox root, so this is a single value:
+        # there can be only one root. A run's --oci-image therefore discards
+        # any config-provided root (an oci mount or a ro-bind /) so the CLI
+        # image unambiguously wins (CLI overrides config: the run uses a
+        # different / than the config file specified). platform/persist/reset
+        # are set in the config file; the pull policy is overridden per run
+        # with --pull.
+        oci_image = getattr(args, "oci_image", None)
+        if oci_image:
+            mounts = result.get("mounts", [])
+            result["mounts"] = [m for m in mounts if not (isinstance(m, dict) and (m.get("target") in (None, "/")))]
+            result["mounts"].append({"type": "oci", "image": oci_image})
+
+        # --pull POLICY overrides the pull policy for every oci mount (config
+        # or --oci-image). never = use the cache only; newer = auto-pull when the
+        # image digest changed since the last materialization.
+        pull_policy = getattr(args, "pull", None)
+        if pull_policy is not None:
+            for mount in result.get("mounts", []):
+                if isinstance(mount, dict) and mount.get("type") == "oci":
+                    mount["pull"] = pull_policy
+
+        # Override capabilities with --cap-add / --cap-drop.
+        # Write to "keep" / "drop": those are the keys _parse_capabilities reads
+        # (and the canonical schema keys). Writing to any other name (e.g.
+        # "kept"/"dropped") would silently drop the override, since _parse_
+        # capabilities only reads "keep"/"drop".
         for cap in getattr(args, "cap_add", []):
-            if "kept" not in result.get("capabilities", {}):
-                result.setdefault("capabilities", {})["kept"] = []
-            result["capabilities"]["kept"].append(cap)
+            if "keep" not in result.get("capabilities", {}):
+                result.setdefault("capabilities", {})["keep"] = []
+            result["capabilities"]["keep"].append(cap)
 
         for cap in getattr(args, "cap_drop", []):
-            if "dropped" not in result.get("capabilities", {}):
-                result.setdefault("capabilities", {})["dropped"] = []
-            result["capabilities"]["dropped"].append(cap)
+            if "drop" not in result.get("capabilities", {}):
+                result.setdefault("capabilities", {})["drop"] = []
+            result["capabilities"]["drop"].append(cap)
 
         # Override unshare with --unshare (comma-separated list)
         for ns_str in getattr(args, "unshare", []):
@@ -483,6 +515,19 @@ class ConfigLoader:
         hostname = data.get("hostname")
         timeout = data.get("timeout")
 
+        # For an OCI-image root (the whole sandbox root), substitute the
+        # OCI_USER_UNRESOLVED sentinel when the user did not explicitly set a
+        # uid/gid: the host user almost never exists inside a bare image, so
+        # the builder resolves the sentinel to the image's own declared USER
+        # (or root, 0:0, when the image declares none). Left as None for
+        # host/bind roots, so the sandbox runs as the host user. An explicit
+        # CLI/config value is never the sentinel and always wins.
+        uid = data.get("uid")
+        gid = data.get("gid")
+        if any(m.type == "oci" for m in mounts):
+            uid = OCI_USER_UNRESOLVED if uid is None else uid
+            gid = OCI_USER_UNRESOLVED if gid is None else gid
+
         return SandboxConfig(
             name=data["name"],
             chdir=data.get("chdir"),
@@ -493,8 +538,8 @@ class ConfigLoader:
             secrets=secrets,
             die_with_parent=data.get("die_with_parent", True),
             new_session=data.get("new_session", True),
-            uid=data.get("uid"),
-            gid=data.get("gid"),
+            uid=uid,
+            gid=gid,
             hostname=hostname,
             timeout=timeout,
             env_vars=env_vars,
@@ -638,6 +683,9 @@ class ConfigLoader:
               * 'workdir' must be a non-empty string and is only valid for
                 overlay/ro-overlay/tmp-overlay mounts.
               * 'source' is not valid for ro-overlay/tmp-overlay mounts.
+              * 'image' is required for oci mounts; 'platform'/'pull' are
+                optional ('pull' ∈ {never, newer}); 'persist'/'reset' are
+                booleans. These are rejected on all other mount types.
 
         Without this layer, a user could specify:
             mounts:
@@ -709,8 +757,90 @@ class ConfigLoader:
             if mount_type in ("ro-overlay", "tmp-overlay") and "source" in mount:
                 raise ConfigValidationError(f"mount[{i}]: 'source' is not valid for '{mount_type}' mounts; use 'overlay-src' layers")
 
+            # OCI-specific fields (only valid for the oci type). `image` is the
+            # required OCI reference; `platform`/`pull` are optional; `persist`
+            # toggles a persistent overlay vs a transient tmpfs overlay; `reset`
+            # discards the persistent overlay before the next run while keeping
+            # the cached image. These keys are left in place (not popped) so they
+            # map onto the Mount dataclass fields below.
+            if mount_type == "oci":
+                image = mount.get("image")
+                if not isinstance(image, str) or not image:
+                    raise ConfigValidationError(f"mount[{i}]: 'image' must be a non-empty string")
+                if "name" in mount:
+                    name = mount["name"]
+                    if not isinstance(name, str) or not name:
+                        raise ConfigValidationError(f"mount[{i}]: 'name' must be a non-empty string")
+                if "platform" in mount:
+                    platform = mount["platform"]
+                    if not isinstance(platform, str) or not platform:
+                        raise ConfigValidationError(f"mount[{i}]: 'platform' must be a non-empty string")
+                if "pull" in mount:
+                    pull = mount["pull"]
+                    if not isinstance(pull, str) or pull not in ("never", "newer"):
+                        raise ConfigValidationError(f"mount[{i}]: 'pull' must be 'never' or 'newer', got {pull!r}")
+                if "persist" in mount:
+                    persist = mount["persist"]
+                    if not isinstance(persist, bool):
+                        raise ConfigValidationError(f"mount[{i}]: 'persist' must be a boolean")
+                if "reset" in mount:
+                    reset = mount["reset"]
+                    if not isinstance(reset, bool):
+                        raise ConfigValidationError(f"mount[{i}]: 'reset' must be a boolean")
+                if "upper" in mount:
+                    raise ConfigValidationError(
+                        f"mount[{i}]: 'upper' is not a valid 'oci' mount field; the overlay upper is managed in the cache"
+                    )
+            else:
+                # OCI fields are not valid for other mount types.
+                for key in ("image", "platform", "pull", "persist", "reset", "name"):
+                    if key in mount:
+                        raise ConfigValidationError(f"mount[{i}]: '{key}' is only valid for 'oci' mounts, got type '{mount_type}'")
+
             validated_mounts.append(Mount(**mount))
+
+        # An `oci` mount materializes an image as the entire sandbox root: it
+        # cannot share `/` with another mount. A second `/` mount (e.g. the
+        # default `ro-bind / /`, or one appended by `--oci-image`) is applied
+        # after the overlay and would shadow the image (the host root wins).
+        # When more than one mount targets `/`, keep a single one — the `oci`
+        # mount if any, otherwise the first — so an OCI image is unambiguously
+        # the root.
+        validated_mounts = self._resolve_single_root(validated_mounts)
         return validated_mounts
+
+    @staticmethod
+    def _resolve_single_root(mounts: list[Mount]) -> list[Mount]:
+        """Ensure at most one mount targets `/`, with an `oci` mount winning.
+
+        An `oci` mount is the whole sandbox root and cannot share `/` with
+        another mount: a second `/` mount is applied after the overlay on the
+        bwrap command line and would shadow the materialized image (the host
+        root would win). When more than one mount targets `/`, this keeps a
+        single one — the `oci` mount if any is present, otherwise the first —
+        and drops the rest. Mounts that do not target `/` are unchanged.
+
+        An `oci` mount defaults its target to `/` (the whole root); a missing
+        ``target`` therefore also counts as claiming the root, matching how
+        :meth:`Mount.build` resolves it.
+
+        Args:
+            mounts: The parsed mount list.
+
+        Returns:
+            The same list with at most one `/` mount retained.
+        """
+
+        def _is_root(m: Mount) -> bool:
+            if m.type == "oci":
+                return (m.target or "/") == "/"
+            return (m.target or "") == "/"
+
+        root_mounts = [m for m in mounts if _is_root(m)]
+        if len(root_mounts) <= 1:
+            return mounts
+        keep = next((m for m in root_mounts if m.type == "oci"), root_mounts[0])
+        return [m for m in mounts if not _is_root(m)] + [keep]
 
     def _ensure_run_mount(self, mounts: list[Mount]) -> list[Mount]:
         """Ensure a writable tmpfs /run exists for the stdio socket/stub wiring.

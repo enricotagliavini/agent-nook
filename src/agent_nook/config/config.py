@@ -78,12 +78,27 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from dataclasses import field
+from typing import TYPE_CHECKING
 from typing import Any
 
 from agent_nook.utils.logger import main_logger
 
 
+if TYPE_CHECKING:
+    from agent_nook.sandbox.oci import ResolvedUser
+
+
 _logger = main_logger(__name__)
+
+
+# Sentinel for SandboxConfig.uid / SandboxConfig.gid. The loader substitutes
+# it for an OCI-image root (the whole sandbox root) when the user did not
+# explicitly provide a uid/gid. The builder replaces it at build time with the
+# image's own declared USER (from the image's config blob): an OCI root then
+# runs as whatever USER the image specifies, or root (0:0) when the image
+# declares none. A real uid is always >= 0, so -1 is an unambiguous "not yet
+# resolved" marker that a CLI/config value can never collide with.
+OCI_USER_UNRESOLVED = -1
 
 
 @dataclass
@@ -106,6 +121,8 @@ class Mount:
                     "overlay-src": ["/host/lower1", "/host/lower2"]}
     - ro-overlay:  {"target": "/sandbox/path", "overlay-src": ["/host/lower1", "/host/lower2"]}
     - tmp-overlay: {"target": "/sandbox/path", "overlay-src": ["/host/lower1"]}
+    - oci:         {"image": "ubuntu:24.04", "target": "/", "pull": "never", "persist": false,
+                    "platform": "linux/amd64", "reset": true}
 
     ## Validation
 
@@ -113,7 +130,7 @@ class Mount:
 
       - Mount type must be one of: bind, ro-bind, dev-bind, bind-try, ro-bind-try,
         dev-bind-try, tmpfs, proc, dev, dir,
-        overlay, ro-overlay, tmp-overlay.
+        overlay, ro-overlay, tmp-overlay, oci.
       - Bind/ro-bind/dev-bind and their *-try variants require both `source` and
         `target` to be non-None. `*-try` mounts (and `create-source`/`create-as`)
         are mutually exclusive: the try variants reject the source flags.
@@ -125,6 +142,10 @@ class Mount:
         `overlay_src` layers; `tmp-overlay` requires `target` and at least one
         `overlay_src` layer. `source`/`workdir` are forbidden for ro-overlay and
         tmp-overlay, and `overlay_src`/`workdir` for all non-overlay types.
+      - `oci` requires `image` (the OCI reference); `target` defaults to "/"
+        (a non-empty string is accepted as-is). `pull` (if set) must be
+        "never" or "newer". `platform` (optional str) and `persist` (bool)
+        are accepted as-is.
 
     build() is invoked by the builder (Layer 7, build_mounts_order()) when the
     bwrap command line is constructed. It is a defensive boundary that catches
@@ -139,6 +160,8 @@ class Mount:
     Args:
         source: The source path (required for bind, ro-bind, dev-bind types).
         target: The target path inside the sandbox (required for all types).
+              For `oci` mounts it defaults to "/" (the image is the whole
+              root) and is optional.
         type: The mount type. Must be one of: bind, ro-bind, dev-bind, bind-try,
               ro-bind-try, dev-bind-try, tmpfs,
               proc, dev, dir.
@@ -159,6 +182,37 @@ class Mount:
         workdir: Internal kernel workdir for `overlay` mounts: a directory on
               the same filesystem as `source`, created when missing. Only
               meaningful for `overlay` mounts. Default: None.
+        image: OCI image reference (e.g. `"ubuntu:24.04"`) for `oci` mounts.
+              Used as the read-only lower layer of an overlay, so the sandbox
+              root is a materialized image with a writable overlay on top.
+              Only meaningful for `oci` mounts. Default: None.
+        name: Folder name for the cached image, the equivalent of
+              ``agent-nook image pull --name``. When unset, it is inferred
+              from ``image`` (its sanitized reference, with the registry host
+              stripped). Only meaningful for `oci` mounts. Default: None.
+        platform: OCI platform selector (e.g. `"linux/amd64"`) for `oci`
+              mounts. Optional; when unset, skopeo uses the host platform.
+              Only meaningful for `oci` mounts. Default: None.
+        pull: Pull policy for `oci` mounts: `"never"` (default, never contact
+              the registry — error if uncached) or `"newer"` (auto-pull when
+              the image digest has changed since the last materialization).
+              Only meaningful for `oci` mounts. Default: None (treated as
+              "never").
+        persist: Whether `oci` mounts keep their writable overlay between runs.
+              When True (default), a persistent overlay (`--overlay UPPER WORK
+              /`) is emitted; when False, a transient tmpfs overlay
+              (`--tmp-overlay /`) is used and writes are discarded on exit.
+              Only meaningful for `oci` mounts. Default: True.
+        reset: Whether the `oci` mount wipes its persistent overlay
+              (``upper/`` and ``work/`` under the cache) before each run
+              while keeping the cached image (``lower/``). When True (the
+              default), every run starts fresh from the cached image, like
+              starting a container — no writes carry over to the next run.
+              When False, the persistent overlay is kept between runs so long
+              activities can carry over; pair it with ``pull: never`` so an
+              image update does not wipe the overlay (a re-pull always
+              discards ``upper/``). Only meaningful for `oci` mounts.
+              Default: True.
     """
 
     source: str | None = field(default=None, repr=False)
@@ -170,18 +224,45 @@ class Mount:
     create_as: str = "dir"
     overlay_src: list[str] = field(default_factory=list)
     workdir: str | None = field(default=None, repr=False)
+    image: str | None = field(default=None, repr=False)
+    name: str | None = field(default=None, repr=False)
+    platform: str | None = field(default=None, repr=False)
+    pull: str | None = field(default=None, repr=False)
+    persist: bool = True
+    reset: bool = True
+    # Computed at bwrap-build time (not settable in config): the minimal PATH
+    # matching this mount's materialized image layout, used by the builder when
+    # this oci mount is the sandbox root. None for non-oci mounts or before build.
+    resolved_env_path: str | None = field(default=None, repr=False)
+    # Computed at bwrap-build time (not settable in config): the best sandbox
+    # entry-point interpreter (python3 / sh) found inside this mount's
+    # materialized image, or None when the image has neither. Used by the
+    # builder to decide how to pass secrets down. None for non-oci mounts or
+    # before build.
+    resolved_interpreter: str | None = field(default=None, repr=False)
+    # The image's declared USER resolved to a concrete uid/gid, read from the
+    # materialized layout during mount ordering. None unless this mount is an
+    # oci root that declared a USER. The builder reads it to replace the
+    # OCI_USER_UNRESOLVED sentinel set by the loader (see that constant).
+    resolved_user: ResolvedUser | None = field(default=None, repr=False)
 
-    def build(self) -> list[str]:
+    def build(self, quiet: bool = True) -> list[str]:
         """Build the bwrap arguments for this mount.
 
         build() is invoked by the builder (Layer 7, build_mounts_order())
         when the bwrap command line is constructed. It validates that the
         Mount's type and fields are semantically consistent.
 
+        Args:
+            quiet: When True (the default), keep any OCI pull silent
+                (skopeo ``--quiet`` with captured output). When False, let
+                skopeo stream its per-blob pull progress report to the
+                terminal. Only affects ``oci`` mounts; ignored otherwise.
+
         Validation performed:
           - Mount type must be one of: bind, ro-bind, dev-bind, bind-try, ro-bind-try,
             dev-bind-try, tmpfs, proc, dev, dir,
-            overlay, ro-overlay, tmp-overlay.
+            overlay, ro-overlay, tmp-overlay, oci.
           - Bind/ro-bind/dev-bind and their *-try variants require both `source` and
             `target` to be non-None. `*-try` mounts (and `create-source`/`create-as`)
             are mutually exclusive: the try variants reject the source flags.
@@ -195,6 +276,9 @@ class Mount:
             one `overlay_src` layer. `source`/`workdir` are rejected for
             ro-overlay and tmp-overlay; `overlay_src`/`workdir` are rejected for
             non-overlay types.
+          - `oci` requires `image`; `target` defaults to "/" (a non-empty
+            string is accepted as-is). `pull` (if set) must be "never" or
+            "newer".
 
         Without this check, a Mount created programmatically with invalid
         fields could slip through to the bwrap builder, causing cryptic
@@ -225,10 +309,11 @@ class Mount:
             "overlay",
             "ro-overlay",
             "tmp-overlay",
+            "oci",
         ):
             raise ValueError(
                 f"Unknown mount type: {self.type}. "
-                "Valid types: bind, ro-bind, dev-bind, bind-try, ro-bind-try, dev-bind-try, tmpfs, proc, dev, dir, overlay, ro-overlay, tmp-overlay"
+                "Valid types: bind, ro-bind, dev-bind, bind-try, ro-bind-try, dev-bind-try, tmpfs, proc, dev, dir, overlay, ro-overlay, tmp-overlay, oci"
             )
 
         if self.create_as not in ("dir", "file"):
@@ -236,6 +321,9 @@ class Mount:
 
         if mount_type in ("overlay", "ro-overlay", "tmp-overlay"):
             return self._build_overlay_args(mount_type)
+
+        if mount_type == "oci":
+            return self._build_oci_args(quiet=quiet)
 
         if self.overlay_src or self.workdir is not None:
             raise ValueError(
@@ -258,8 +346,12 @@ class Mount:
             if self.target is None:
                 raise ValueError("tmpfs mount requires a target")
             size_bytes = self._parse_size(self.size)
+            # bwrap's --size must precede the following --tmpfs; it sets the
+            # size (in bytes) of the *next* tmpfs mount. Emitting the size as a
+            # positional argument to --tmpfs (e.g. --tmpfs /tmp 4294967296) is
+            # invalid and ignored by bwrap.
             if size_bytes is not None and size_bytes > 0:
-                args.extend(["--tmpfs", self.target, str(size_bytes)])
+                args.extend(["--size", str(size_bytes), "--tmpfs", self.target])
             else:
                 args.extend(["--tmpfs", self.target])
 
@@ -372,6 +464,81 @@ class Mount:
                 raise ValueError("tmp-overlay mount requires at least one overlay-src layer")
             args.extend(["--tmp-overlay", self.target])
 
+        return args
+
+    def _build_oci_args(self, quiet: bool = True) -> list[str]:
+        """Build the bwrap arguments for an OCI-image root mount.
+
+        Materializes the OCI image as a read-only lower layer and emits an
+        overlay mount on top, so the sandbox root is a materialized image with
+        a writable overlay — the original image is never modified. Writes are
+        either persistent (``persist: true`` -> ``--overlay UPPER WORK /``) or
+        transient (``persist: false`` -> ``--tmp-overlay /``).
+
+        Validation performed:
+          - ``image`` is required (the OCI reference, e.g. ``"ubuntu:24.04"``).
+          - ``name`` (optional) sets the cached image's folder name (the
+            equivalent of ``--name``); when unset, it is inferred from
+            ``image`` (its sanitized reference, registry host excluded).
+          - ``target`` defaults to ``/`` (an OCI image is the whole root); a
+            non-empty string is accepted as-is.
+          - ``pull`` (optional) must be ``never`` or ``newer``.
+          - ``platform`` (optional str) and ``persist`` (bool) are accepted as-is.
+
+        Args:
+            quiet: When True (the default), keep the pull silent (skopeo
+                ``--quiet`` with captured output). When False, let skopeo stream
+                its per-blob progress report to the terminal.
+
+        Returns:
+            A list of bwrap CLI arguments for this mount.
+
+        Raises:
+            ValueError: If the mount is malformed (missing image, a non-string
+                target, or an invalid pull policy).
+        """
+        if self.image is None:
+            raise ValueError("oci mount requires a non-empty 'image' (the OCI image reference, e.g. 'ubuntu:24.04')")
+        if self.name is not None and (not isinstance(self.name, str) or not self.name):
+            raise ValueError("oci mount 'name' must be a non-empty string")
+        # An OCI image is the whole root, so the mount target defaults to "/".
+        # A different (non-empty) target is allowed rather than rejected.
+        if self.target is not None and (not isinstance(self.target, str) or not self.target):
+            raise ValueError("oci mount target must be a non-empty string")
+        target = self.target or "/"
+        if self.pull is not None and self.pull not in ("never", "newer"):
+            raise ValueError(f"oci mount 'pull' must be 'never' or 'newer', got {self.pull!r}")
+        if self.overlay_src or self.workdir is not None:
+            raise ValueError(
+                f"Mount type '{self.type}' does not support 'overlay-src'/'workdir' "
+                "(only overlay, ro-overlay and tmp-overlay mounts do)"
+            )
+
+        # Lazy import: sandbox/oci.py imports zstandard (native), which we do
+        # not want pulled in at config.py module load. Placed after validation
+        # so a malformed oci mount raises a clear ValueError before touching it.
+        from agent_nook.sandbox.oci import materialize
+        from agent_nook.sandbox.oci import resolve_image_user
+        from agent_nook.sandbox.oci import resolve_interpreter
+        from agent_nook.sandbox.oci import resolve_root_path
+
+        lower, upper, work, image_dir = materialize(self, reset=self.reset, quiet=quiet)
+        # Record the image's own PATH layout for the builder (root is this image).
+        self.resolved_env_path = resolve_root_path(lower)
+        # Record the image's declared USER as a concrete uid/gid so the builder
+        # can honor it when resolving the OCI_USER_UNRESOLVED sentinel: None
+        # means the image declares no user (the builder then defaults to root).
+        self.resolved_user = resolve_image_user(image_dir, lower)
+        # Record the best entry-point interpreter (python3 / sh) for the builder
+        # to decide how to pass secrets down; None means the image can't run the
+        # secret wrapper (handled as a clean error by the builder).
+        interpreter = resolve_interpreter(lower)
+        self.resolved_interpreter = interpreter.name if interpreter is not None else None
+        args: list[str] = ["--overlay-src", lower]
+        if self.persist:
+            args.extend(["--overlay", upper, work, target])
+        else:
+            args.extend(["--tmp-overlay", target])
         return args
 
     @staticmethod
@@ -649,7 +816,7 @@ class SandboxConfig:
         - type: "bind-try"   → --bind-try SRC DEST (skipped if source missing)
         - type: "ro-bind-try"→ --ro-bind-try SRC DEST (skipped if source missing)
         - type: "dev-bind-try"→ --dev-bind-try SRC DEST (skipped if source missing)
-        - type: "tmpfs"     → --tmpfs TARGET [SIZE]
+        - type: "tmpfs"     → --size SIZE --tmpfs TARGET
         - type: "proc"      → --proc TARGET
         - type: "dev"       → --dev TARGET
         - type: "dir"       → --dir TARGET
@@ -660,8 +827,14 @@ class SandboxConfig:
         - timeout: 0.5                   → Command fails after half a second
 
     Identity:
-        - uid: int or None (default) → No override; the sandboxed process
-          runs as the host user. When set, bwrap's --uid runs it as this uid.
+        - uid: int or None (default) → Override handling depends on the sandbox
+          root. For an ``oci`` mount (the whole root) the loader substitutes the
+          ``OCI_USER_UNRESOLVED`` sentinel when unset: the host user almost
+          never exists inside a bare image, so the builder resolves the sentinel
+          to the image's own declared USER (or root, 0:0, when the image
+          declares none). For a host/bind root the default is ``None`` (run as
+          the host user). An explicit CLI/config value always wins. When set
+          (a real uid), bwrap's --uid runs it as this uid.
           Requires --unshare-user (enabled by default in the config).
         - gid: int or None (default) → Same, for the group (bwrap's --gid).
 

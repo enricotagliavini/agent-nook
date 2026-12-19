@@ -215,11 +215,15 @@ class BwrapSandbox:
     def __init__(
         self,
         config: SandboxConfig | None = None,
+        quiet: bool = False,
     ) -> None:
         """Initialize BwrapSandbox with a config.
 
         Args:
             config: REQUIRED sandbox configuration. Cannot be None.
+            quiet: When True, let skopeo stream its per-blob OCI pull progress
+                report to the terminal during materialization. When False (the
+                default), keep the pull silent.
 
         Example:
             sandbox = BwrapSandbox(config)
@@ -229,6 +233,7 @@ class BwrapSandbox:
             raise ValueError("config is required and cannot be None")
         self._config = config
         self._builder = BwrapBuilder(config)
+        self._quiet = quiet
 
     @property
     def config(self) -> SandboxConfig:
@@ -241,6 +246,7 @@ class BwrapSandbox:
         socket_mounts: object = None,
         stdio_stub_path: str | None = None,
         secrets: SecretsBundle | None = None,
+        quiet: bool = False,
     ) -> list[str]:
         """Build the bwrap command line.
 
@@ -261,6 +267,9 @@ class BwrapSandbox:
                 or ``None`` (no secrets). When provided, secrets are read-only
                 bind-mounted into ``/run/secrets``; env-exposed secrets are
                 exported by the ``secrets_env.py`` wrapper before the command.
+            quiet: When True, let skopeo stream its per-blob OCI pull progress
+                report to the terminal during materialization. When False (the
+                default), keep the pull silent.
 
         Returns:
             The complete bwrap command line.
@@ -270,6 +279,7 @@ class BwrapSandbox:
             socket_mounts=socket_mounts,
             stdio_stub_path=stdio_stub_path,
             secrets=secrets,
+            quiet=quiet,
         )
 
     def run(self, command: list[str]) -> SandboxResult:
@@ -330,6 +340,7 @@ class BwrapSandbox:
                 socket_mounts=orchestrator.socket_mounts(),
                 stdio_stub_path=_stdio_stub_host_path(),
                 secrets=secrets_bundle,
+                quiet=self._quiet,
             )
 
             _logger.debug("Full bwrap command: %s", " ".join(bwrap_cmd), extra={"command_only": True})
@@ -343,6 +354,15 @@ class BwrapSandbox:
         finally:
             secrets_bundle.cleanup()
             orchestrator.stop()
+            # OCI mounts materialize transient staging under the cache while
+            # building the command above; sweep it as a backstop so a failed
+            # or interrupted run leaves nothing behind. The oci module already
+            # removes its own staging after each materialization, so this is a
+            # harmless, idempotent sweep (skipped when there are no oci mounts).
+            if any(m.type.lower().strip() == "oci" for m in self._config.mounts):
+                from agent_nook.sandbox import oci
+
+                oci.cleanup()
 
         return SandboxResult(
             success=result.returncode == 0,

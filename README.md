@@ -12,10 +12,11 @@ A lightweight sandbox for AI agents using **[bubblewrap](https://github.com/cont
 A simple sandbox for AI agents, built on top of **[bubblewrap](https://github.com/containers/bubblewrap)** — the low-level sandboxing tool at the core of [Flatpak](https://flatpak.org/).
 
 Unlike full container systems (podman, docker, apptainer), this is:
-- **No dedicated image required** — sandbox starts from the host filesystem
+- **Runs off the host filesystem by default** — zero setup, no image to download; the sandbox starts from the host OS
+- **Or any standard OCI image** — root the sandbox on a `docker://`, `oci:`, or `file:` image (self-contained, reproducible root) with a writable overlay on top
 - **No root required** — works with unprivileged users
 - **Lightweight & fast** — minimal overhead, no daemon required
-- **Easy to install** — python based, nearly zero dependencies (Python + PyYAML), pip or pipx install
+- **Easy to install** — python based, minimal dependencies (Python + PyYAML + zstandard), pip or pipx install
 - **No online services interaction** — it doesn't need to download recipes or templates online. Should be simple enough to setup the configuration from the examples
 
 This project has similarities and shares many goal with the following projects, which you can consider as alternative is you wish:
@@ -65,11 +66,11 @@ agent-nook run echo hello from sandbox
 | Concern | Choice | Why |
 |---------|--------|-----|
 | Sandboxing | Bubblewrap | Low-level, no root, no daemon, Flatpak-proven |
-| Images | Optional | Keep it simple; the sandbox can use host filesystem, or, if desired, also a custom image |
+| Images | Optional | The sandbox roots on the host filesystem (no download) **or** on any standard OCI image (`docker://`, `oci:`, `file:`), materialized read-only under a writable overlay |
 | Runtime | None | bwrap has no background service |
 | Config format | YAML | Human-readable, standard for config files |
 | Logging | `logging` module + XDG | Standard library, no dependencies |
-| Language | Python 3.10+ | Type hints, dataclasses, modern features |
+| Language | Python 3.12+ | Type hints, dataclasses, modern features |
 
 ## How it works
 
@@ -90,7 +91,7 @@ Bubblewrap creates a **userspace sandbox** by:
 
 ### Mount types
 
-Thirteen mount types are supported:
+Fourteen mount types are supported:
 
 | Type | Syntax | Description |
 |------|--------|-------------|
@@ -100,13 +101,14 @@ Thirteen mount types are supported:
 | `bind-try` | `--bind-try SRC DEST` | Like `bind`, but skipped if SRC does not exist |
 | `ro-bind-try` | `--ro-bind-try SRC DEST` | Like `ro-bind`, but skipped if SRC does not exist |
 | `dev-bind-try` | `--dev-bind-try SRC DEST` | Like `dev-bind`, but skipped if SRC does not exist |
-| `tmpfs` | `--tmpfs TARGET [SIZE]` | Temporary filesystem in memory |
+| `tmpfs` | `--size SIZE --tmpfs TARGET` | Temporary filesystem in memory |
 | `proc` | `--proc TARGET` | Proc filesystem |
 | `dev` | `--dev TARGET` | Dev filesystem |
 | `dir` | `--dir TARGET` | Directory without content check |
 | `overlay` | `--overlay-src SRC… --overlay RWSRC WORKDIR DEST` | Writable overlayfs union; writes go to RWSRC |
 | `ro-overlay` | `--overlay-src SRC… --ro-overlay TARGET` | Read-only overlayfs union (≥2 layers) |
 | `tmp-overlay` | `--overlay-src SRC… --tmp-overlay TARGET` | Overlayfs union with non-persistent writes |
+| `oci` | `--overlay-src MERGED --overlay UPPER WORK /` | OCI image as read-only root with a writable overlay on top |
 
 ### Namespace isolation
 
@@ -189,6 +191,7 @@ agent-nook run echo hello
 | `status` | Show agent-nook status |
 | `logs` | Show recent logs (live follow with `-f`) |
 | `list` | List available sandboxes |
+| `image` | Manage local OCI images (`image pull` / `image list` / `image rm`) |
 
 ### Running a command in a sandbox
 
@@ -281,8 +284,6 @@ agent-nook logs -F -n 100
 | `--chdir DIR` | Change working directory in sandbox (overrides config) |
 | `--cap-add CAP` | Add capability (e.g. `CAP_NET_BIND_SERVICE`, repeat for multiple) |
 | `--cap-drop CAP` | Drop capability (e.g. `CAP_SYS_ADMIN`, repeat for multiple) |
-| `--caps CAP` | Additional capability to add (repeat for multiple) |
-| `--drop-caps CAP` | Additional capability to drop (repeat for multiple) |
 | `--unshare NS` | Unshare namespace (e.g. `pid,uts,ipc`, repeat for multiple) |
 | `--bind SRC:DEST` | Bind mount host SRC to sandbox DEST (repeat for multiple) |
 | `--ro-bind SRC:DEST` | Read-only bind mount host SRC to sandbox DEST (repeat for multiple) |
@@ -292,13 +293,15 @@ agent-nook logs -F -n 100
 | `--ro-overlay DEST` | Read-only overlayfs mount from at least two preceding `--overlay-src` layers (repeat for multiple) |
 | `--tmp-overlay DEST` | Overlayfs mount from preceding `--overlay-src` layers with non-persistent writes (repeat for multiple) |
 | `--overlay-src SRC` | Lower layer for the next `--overlay`/`--ro-overlay`/`--tmp-overlay` (repeat for multiple) |
+| `--oci-image REF` | Run the sandbox with this OCI image as the root (`REF` is `docker://`, `oci:`, or `file:`); materialized as a read-only root with a writable overlay on top (set `platform`/`persist`/`reset` in the config file). If `REF` matches the name of a previously pulled image, that image is reused. Wins over any "/" mount in the config file; there is only one root. |
+| `--pull POLICY` | Pull policy for oci mounts: `never` (use cache only) or `newer` (auto-pull when the image digest changed; overrides config). To manage the image store itself (pull ahead of time under a name, list, or remove), use the `image` subcommand (see [Image management](#image-management)) |
 | `--env KEY=VALUE` | Set environment variable (repeat for multiple) |
 | `--unset-env KEY` | Unset environment variable (repeat for multiple) |
 | `--secret NAME=SOURCE` | Add a secret from a host file (`NAME=/path`) or a host command (`NAME=cmd:ARGS`); the command's stdout becomes the secret value (a single trailing newline is stripped). Read-only bind-mounted at `/run/secrets/<name>` (repeat for multiple) |
 | `--secret-env NAME=VAR` | Export a `--secret` inside the sandbox as the env var `VAR` (opt-in; without it the secret is file-only) (repeat for multiple) |
 | `--hostname HOSTNAME` | Set sandbox hostname |
-| `--uid UID` | Run the sandbox as this uid instead of the host user (requires `--unshare-user`) |
-| `--gid GID` | Run the sandbox as this gid instead of the host group (requires `--unshare-user`) |
+| `--uid UID` | Run the sandbox as this uid instead of the host user (defaults to the image's declared USER for OCI image roots; requires `--unshare-user`) |
+| `--gid GID` | Run the sandbox as this gid instead of the host group (defaults to the image's declared GROUP for OCI image roots; requires `--unshare-user`) |
 | `--timeout SECONDS` | Maximum execution time in seconds (overrides config) |
 | `--new-session` | Create new session (prevents TIOCSTI attacks, **default: on**) |
 | `--no-new-session` | Don't create new session (allows TIOCSTI) |
@@ -307,6 +310,8 @@ agent-nook logs -F -n 100
 | `-q`/`--quiet` | Suppress non-error output (log level WARN) |
 | `--die-with-parent` | Kill sandbox child when parent dies (**default: on**) |
 | `--no-die-with-parent` | Keep sandbox alive after parent exits |
+
+Console log lines carry a `YYYY-MM-DD HH:MM:SS - agent_nook[<sandbox>] - <LEVEL> - ` prefix only for `WARNING` and above. `INFO`/`DEBUG` print as a clean, unprefixed message (e.g. `No images cached.`), so routine output stays readable while problems still stand out. The on-disk log file keeps the full prefix on every line. `-q`/`--verbose` still only change the level threshold.
 
 ## Configuration
 
@@ -362,8 +367,8 @@ Edit `~/.config/agent-nook/sandbox.yaml` to customize:
 - **`hostname`**: Sandbox hostname (implies UTS namespace unshare)
 - **`die_with_parent`**: Kill sandbox children when parent exits (default: `true`). Relies on the kernel's `PDEATHSIG` (bwrap's `--die-with-parent`); on systems where that mechanism is restricted or ignored (some containerized/CI environments), sandboxed processes may outlive agent-nook.
 - **`new_session`**: Create a new session (prevents TIOCSTI attacks, default: `true`)
-- **`uid`**: Run the sandbox as this uid instead of the host user (default: unset = host user). Requires the `user` namespace in `unshare` (enabled by default). Can be overridden at runtime with `--uid UID`.
-- **`gid`**: Run the sandbox as this gid instead of the host group (default: unset = host group). Requires the `user` namespace in `unshare` (enabled by default). Can be overridden at runtime with `--gid GID`.
+- **`uid`**: Run the sandbox as this uid instead of the host user. Default: unset = host user for a host/bind root; the image's declared USER for an OCI image root (the loader substitutes a sentinel the builder resolves to the image's own user, or root, `0:0`, when the image declares none). Requires the `user` namespace in `unshare` (enabled by default). Can be overridden at runtime with `--uid UID`.
+- **`gid`**: Run the sandbox as this gid instead of the host group. Default: unset = host group for a host/bind root; the image's declared group for an OCI image root (root, `0:0`, when the image declares none). Requires the `user` namespace in `unshare` (enabled by default). Can be overridden at runtime with `--gid GID`.
 - **`timeout`**: Maximum execution time in seconds (`null` = no timeout). Can be overridden at runtime with `--timeout SECONDS`. On timeout, agent-nook exits non-zero and kills the bwrap process; the sandboxed command itself is terminated via `die_with_parent`, so it carries the same platform caveat — on systems that ignore `PDEATHSIG`, the command may keep running until it finishes on its own.
 - **`env_vars`**: Environment variables to set (YAML map: `KEY: value`)
 - **`unset_vars`**: Environment variables to unset as a space-separated string, or `ALL` to clear all env vars (e.g. `unset_vars: "PATH HOME"` or `unset_vars: ALL`)
@@ -371,7 +376,7 @@ Edit `~/.config/agent-nook/sandbox.yaml` to customize:
 
 ### Supported mount types
 
-Thirteen mount types are supported:
+Fourteen mount types are supported:
 
 ```yaml
 # Read-write bind mount
@@ -447,6 +452,58 @@ mounts:
     type: tmp-overlay
     overlay-src:
       - /host/lower1
+
+# OCI image as the read-only root, with a writable overlay on top (the image
+# is materialized into the cache and never modified). `pull` defaults to
+# "never"; `persist` defaults to true (persistent overlay); `reset` defaults
+# to true (wipe the overlay each run). `target` is optional and defaults to
+# "/" (the image is the whole root). An OCI image is the whole sandbox root, so
+# there is only one: if the config also mounts "/" (e.g. `ro-bind / /`) an
+# `oci` mount wins and the other "/" mount is discarded; a CLI `--oci-image`
+# wins over any config "/".
+  - image: ubuntu:24.04
+    type: oci
+    pull: newer
+    persist: true
+    platform: linux/amd64
+    # reset defaults to true — wipe the writable overlay every run. Set
+    # reset: false to carry it over for long activities (and pull: never so an
+    # image update does not discard the upper level).
+
+# Pull policy:
+#   pull: never  (default) — never contact the registry; use the cached image,
+#                error if it is not cached.
+#   pull: newer  — resolve the image digest (network); if it changed since the
+#                last materialization, re-pull and re-extract; otherwise reuse
+#                the cache.
+# Persist:
+#   persist: true  (default) — the writable overlay (upper/) persists across
+#                runs, so writes survive; it is discarded only when the image
+#                digest changes.
+#   persist: false — the writable overlay is a transient tmpfs, discarded on
+#                exit.
+# Reset:
+#   reset: true  (default) — wipe the persistent overlay (upper/ and work/)
+#                before each run, starting fresh from the cached image every
+#                time (like a container).
+#   reset: false — carry the persistent overlay over between runs for long
+#                activities; pair with pull: never, because a re-pull (a
+#                changed digest) always discards upper/.
+# Platform:
+#   platform: optional OCI platform, e.g. "linux/amd64" (default: host).
+#
+# The image is fetched and merged by **skopeo** (a system binary, like
+# bubblewrap — install it to use OCI images) and Python's tarfile; the merged
+# rootfs is cached under `$XDG_CACHE_HOME/agent-nook/oci/<ref>/`
+# (default `~/.cache/agent-nook/oci/<ref>/`). The persistent overlay
+# upper/work dirs also live there and are managed by agent-nook.
+#
+# PATH inside an OCI-rooted sandbox follows conventional container semantics:
+# agent-nook sets a minimal PATH matching the image's own layout (only the bin
+# dirs the image actually contains, e.g. `/usr/bin` for a minimal image,
+# `/usr/sbin:/usr/bin` for a usrmerge image where `/bin` -> `/usr/bin`), rather
+# than inheriting the host PATH. This is computed from the materialized image
+# itself, so an explicit `PATH` via `--env PATH=...` (or `env_vars`) still wins.
 ```
 
 CLI equivalents:
@@ -455,7 +512,7 @@ CLI equivalents:
 - `--dev-bind SRC:DEST` → `type: dev-bind`
 - `--bind-try SRC:DEST` → `type: bind-try` (skipped if SRC is missing)
 - `--ro-bind-try SRC:DEST` → `type: ro-bind-try` (skipped if SRC is missing)
-- `--tmpfs TARGET [SIZE]` → `type: tmpfs` with optional `size`
+- `--size SIZE --tmpfs TARGET` → `type: tmpfs` with optional `size`
 - `--proc TARGET` → `type: proc`
 - `--dev TARGET` → `type: dev`
 - `--dir TARGET` → `type: dir`
@@ -463,6 +520,7 @@ CLI equivalents:
 - `--ro-overlay DEST` → `type: ro-overlay`
 - `--tmp-overlay DEST` → `type: tmp-overlay`
 - `--overlay-src SRC` → an entry in `overlay-src` of the next overlay mount
+- `--oci-image REF` → `type: oci` with `image: REF` (the OCI reference: `docker://`, `oci:`, or `file:`). An OCI image becomes the sandbox root with a writable overlay on top; it is a single value (there is only one root). Set `platform`/`persist`/`reset` in the config file; override the pull policy with `--pull`. A `--oci-image` on the command line wins over any "/" mount in the config file. (Manage the image store itself — pull/list/rm — with the `image` subcommand, see [Image management](#image-management).)
 
 Overlay mounts require a bubblewrap with overlay support (≥ 0.4.0) and, for
 multi-layer unions, a Linux kernel ≥ 4.0. Layer order: `overlay-src` entries
@@ -470,6 +528,46 @@ are listed bottom to top (later entries shadow earlier ones); for `overlay`
 mounts the `source` (RWSRC) layer sits above all of them and receives all
 writes. The `workdir` of an `overlay` mount must be a directory on the same
 filesystem as `source`; it is created when missing and reused across runs.
+
+### Image management
+
+The three commands below manage the **local OCI image store** — the same cache
+that `run --oci-image` materializes from and reads into. Pulling an image up
+front (or under a friendly name) keeps `run` fast and deterministic; `list`
+inspects what is cached; `rm` discards a stale image. They operate on the shared
+global cache (`$XDG_CACHE_HOME/agent-nook/oci/`), independent of any config file.
+
+```bash
+# Pull an image into the local store (default policy: newer — pulls only when
+# the manifest digest changed, or when the image is not yet cached).
+agent-nook image pull docker://alpine:3.19
+
+# Pull under a friendly folder name (else the name is inferred from the URI,
+# e.g. docker://alpine:3.19 -> alpine_3_19), then reuse it by that name.
+agent-nook image pull docker://ghcr.io/foo/agent:latest --name myagent
+agent-nook run --oci-image myagent python3 agent.py   # reuses the pulled image
+
+# Pull policies (--policy, default: newer):
+#   never  — never contact the network; use the cached image, error if uncached.
+#   newer  — (default) pull only when the digest changed or the image is uncached.
+#   always — always re-pull (ignore the cached digest).
+agent-nook image pull --policy always docker://alpine:3.19
+
+# List every cached image (name, stored reference, last updated) as an aligned table.
+agent-nook image list
+
+# Remove an image by name (folder) or by stored reference.
+agent-nook image rm myagent
+agent-nook image rm docker://alpine:3.19
+```
+
+`image pull` accepts any skopeo transport (`docker://`, `oci:`, `file:`), and
+records the original reference so an image can be identified by name *or* by
+reference. `image rm` resolves the name first, then the reference. The image is
+fetched and merged by **skopeo** (a system binary, like bubblewrap — install it
+to use OCI images); the merged rootfs is cached under
+`$XDG_CACHE_HOME/agent-nook/oci/<ref>/` (default `~/.cache/agent-nook/oci/<ref>/`),
+where the persistent overlay (`upper`/`work`) also lives.
 
 ### Optional mount flags
 
@@ -739,8 +837,9 @@ Bubblewrap is the same technology behind Flatpak. It's a single binary that appl
 
 ### Prerequisites
 
-- Python 3.10 or newer
+- Python 3.12 or newer
 - bubblewrap (install via `dnf install bubblewrap`, `apt install bubblewrap`, `pip install bubblewrap-bin` or download from the [bubblewrap github releases](https://github.com/containers/bubblewrap/releases))
+- **skopeo** (install via `dnf install skopeo`, `apt install skopeo`, or `pip install skopeo-bin`) — only required if you use OCI images (`oci` mounts / `--oci-image`, or `agent-nook image pull`); it fetches and merges the image into the cache. Python's `zstandard` library is required for zstd-compressed OCI layers.
 
 ### Setting up development
 
@@ -760,7 +859,7 @@ pip install -e ".[dev]"
 
 A GitHub Actions workflow (`.github/workflows/tests.yml`) runs on every push and pull request:
 
-- **`test`** — full test suite (`./run_tests.sh`) across a Python 3.10–3.14 matrix on `ubuntu-latest` runners. Integration tests launch real sandboxes, so the job installs `bubblewrap` and lifts Ubuntu 24.04's default AppArmor restriction on unprivileged user namespaces (`kernel.apparmor_restrict_unprivileged_userns=0`).
+- **`test`** — full test suite (`./run_tests.sh`) across a Python 3.12–3.14 matrix on `ubuntu-latest` runners. Integration tests launch real sandboxes, so the job installs `bubblewrap` and `skopeo` and lifts Ubuntu 24.04's default AppArmor restriction on unprivileged user namespaces (`kernel.apparmor_restrict_unprivileged_userns=0`).
 - **`lint`** — `./run_lint.sh --check` (ruff lint + format verification).
 
 ## License
