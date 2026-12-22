@@ -240,48 +240,69 @@ mounts:
 # name capabilities they wish to keep (using full names with CAP_ prefix).
 #
 # Common capability names (must include CAP_ prefix)
-# Full list depends on the exact kernel version
-#   CAP_CHOWN                - modify file ownership
-#   CAP_DAC_OVERRIDE         - bypass permission checks
-#   CAP_NET_RAW              - RAW sockets
-#   CAP_NET_BIND_SERVICE     - bind to privileged ports
-#   CAP_SYS_PTRACE           - debug/trace processes
-#   CAP_DAC_READ_SEARCH      - read/write any file
-#   CAP_SETUID               - change user ID
-#   CAP_SETGID               - change group ID
-#   CAP_SETFCAP              - set file capabilities; also required to map uid 0
-#                              into a new user namespace (needed when running
-#                              bwrap as root inside the sandbox)
-#   CAP_MKNOD                - create device nodes
-#   CAP_CHROOT               - use chroot
-#   CAP_AUDIT_READ           - read audit logs
-#   CAP_FOWNER               - bypass owner permission checks
-#   CAP_FSETID               - preserve setuid/setgid bits
-#   CAP_LINUX_IMMUTABLE      - modify immutable flags
-#   CAP_KILL                 - send signals to any process
-#   CAP_NET_ADMIN            - manage network stack
-#   CAP_NET_BIND_SERVICE     - bind to privileged ports
-#   CAP_NET_BROADCAST        - use broadcast packets
-#   CAP_NET_RAW              - use RAW sockets
-#   CAP_IPC_LOCK             - lock memory
-#   CAP_IPC_OWNER            - access IPC owned by others
-#   CAP_SYS_MODULE           - load kernel modules
-#   CAP_SYS_RAWIO            - raw I/O operations
-#   CAP_SYS_CHROOT           - use chroot
-#   CAP_SYS_BOOT             - reboot the system
-#   CAP_SYS_NICE             - lower process priority
-#   CAP_SYS_RESOURCE         - override resource limits
-#   CAP_SYS_TIME             - set system clock
-#   CAP_SYS_TTY_CONFIG       - configure tty drivers
-#   CAP_SYS_ADMIN            - override most syscalls
-#   CAP_SYS_PTRACE           - trace/debug processes
-#   CAP_SYSLOG               - read/write syslog
-#   CAP_WAKE_ALARM           - trigger wake alarms
-#   CAP_BLOCK_SUSPEND        - suspend/resume suspend
-#   CAP_PERFMON              - access performance counters
-#   CAP_BPF                  - program/query BPF
-#   CAP_CHECKPOINT_RESTORE   - checkpoint/restore
-#   ALL                      - all permitted capabilities
+# Complete list from capabilities(7), in capability-number order; which ones
+# exist depends on the kernel version.
+#   CAP_CHOWN                - arbitrary changes to file UIDs and GIDs
+#   CAP_DAC_OVERRIDE         - bypass file read/write/execute permission checks
+#   CAP_DAC_READ_SEARCH      - bypass file read checks and directory read and
+#                              execute (search) checks
+#   CAP_FOWNER               - bypass checks requiring the filesystem UID to
+#                              match (chmod, utime, ACLs, inode flags)
+#   CAP_FSETID               - don't clear set-user-ID/set-group-ID bits when
+#                              a file is modified
+#   CAP_KILL                 - bypass permission checks for sending signals
+#   CAP_SETGID               - arbitrary manipulations of process GIDs
+#   CAP_SETUID               - arbitrary manipulations of process UIDs
+#   CAP_SETPCAP              - modify the calling thread's capability sets
+#   CAP_LINUX_IMMUTABLE      - set FS_APPEND_FL and FS_IMMUTABLE_FL inode flags
+#   CAP_NET_BIND_SERVICE     - bind a socket to privileged ports (< 1024)
+#   CAP_NET_BROADCAST        - (unused) make socket broadcasts, listen to
+#                              multicasts
+#   CAP_NET_ADMIN            - network ops: interfaces, firewall, routing,
+#                              promiscuous mode, multicast
+#   CAP_NET_RAW              - use RAW and PACKET sockets; bind to any address
+#                              for transparent proxying
+#   CAP_IPC_LOCK             - lock memory (mlock, huge pages)
+#   CAP_IPC_OWNER            - bypass permission checks for System V IPC objects
+#   CAP_SYS_MODULE           - load and unload kernel modules
+#   CAP_SYS_RAWIO            - I/O port ops (iopl, ioperm); access /dev/mem,
+#                              /proc/kcore
+#   CAP_SYS_CHROOT           - use chroot(2); change mount namespaces (setns)
+#   CAP_SYS_PTRACE           - trace arbitrary processes using ptrace(2)
+#   CAP_SYS_PACCT            - configure process accounting (acct(2))
+#   CAP_SYS_ADMIN            - overloaded "all-powerful" capability: mount(2),
+#                              namespaces, and many other privileged operations
+#   CAP_SYS_BOOT             - use reboot(2) and kexec_load(2)
+#   CAP_SYS_NICE             - lower the nice value (raise priority); change
+#                              I/O priority
+#   CAP_SYS_RESOURCE         - override resource limits (setrlimit); ext2
+#                              reserved space, ext3 journaling ioctls
+#   CAP_SYS_TIME             - set the system clock and the hardware clock
+#   CAP_SYS_TTY_CONFIG       - vhangup(2); privileged tty ioctl(2) operations
+#   CAP_MKNOD                - create special files using mknod(2)
+#   CAP_LEASE                - establish leases on arbitrary files (fcntl(2))
+#   CAP_AUDIT_WRITE          - write records to the kernel auditing log
+#   CAP_AUDIT_CONTROL        - enable/disable kernel auditing; change audit
+#                              filter rules
+#   CAP_SETFCAP              - set arbitrary capabilities on a file; since
+#                              Linux 5.12 also required to map uid 0 into a new
+#                              user namespace (needed when running bwrap as
+#                              root inside the sandbox)
+#   CAP_MAC_OVERRIDE         - override Mandatory Access Control (Smack LSM)
+#   CAP_MAC_ADMIN            - MAC configuration or state changes (Smack LSM)
+#   CAP_SYSLOG               - privileged syslog(2) operations; view kernel
+#                              addresses when kptr_restrict is 1
+#   CAP_WAKE_ALARM           - trigger something that will wake up the system
+#   CAP_BLOCK_SUSPEND        - employ features that can block system suspend
+#                              (EPOLLWAKEUP, /proc/sys/wake_lock)
+#   CAP_AUDIT_READ           - read the audit log via a multicast netlink socket
+#   CAP_PERFMON              - performance monitoring (perf_event_open(2),
+#                              performance-impacting BPF operations)
+#   CAP_BPF                  - employ privileged BPF operations
+#   CAP_CHECKPOINT_RESTORE   - checkpoint/restore: ns_last_pid, clone3 set_tid,
+#                              read /proc/pid/map_files of other processes
+#   ALL                      - all permitted capabilities (agent-nook value,
+#                              not a kernel capability)
 #
 capabilities:
   drop:
