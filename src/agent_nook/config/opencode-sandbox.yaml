@@ -262,6 +262,9 @@ mounts:
 #   CAP_DAC_READ_SEARCH      - read/write any file
 #   CAP_SETUID               - change user ID
 #   CAP_SETGID               - change group ID
+#   CAP_SETFCAP              - set file capabilities; also required to map uid 0
+#                              into a new user namespace (needed when running
+#                              bwrap as root inside the sandbox)
 #   CAP_MKNOD                - create device nodes
 #   CAP_CHROOT               - use chroot
 #   CAP_AUDIT_READ           - read audit logs

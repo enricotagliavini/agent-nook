@@ -192,6 +192,7 @@ agent-nook run echo hello
 | `logs` | Show recent logs (live follow with `-f`) |
 | `list` | List available sandboxes |
 | `image` | Manage local OCI images (`image pull` / `image list` / `image rm`) |
+| `skills` | Manage the AI agent skill (`skills preview` / `list` / `add` / `update` / `remove`) |
 
 ### Running a command in a sandbox
 
@@ -569,6 +570,49 @@ to use OCI images); the merged rootfs is cached under
 `$XDG_CACHE_HOME/agent-nook/oci/<ref>/` (default `~/.cache/agent-nook/oci/<ref>/`),
 where the persistent overlay (`upper`/`work`) also lives.
 
+### AI agent skills
+
+agent-nook ships a **skill** — a `SKILL.md` file that teaches AI agents (Claude
+Code, Codex, and other agentskills-compatible runtimes) how to use and configure
+agent-nook: sandboxes, mounts, capabilities, secrets, OCI images. The skill is
+generated from the installed CLI itself (its command tree and version), so it
+always matches what you have installed.
+
+```bash
+# Install into the current project (.agents/skills, symlinked into .claude/skills)
+agent-nook skills add
+
+# Install for all projects (~/.agents/skills, symlinked into ~/.claude/skills)
+agent-nook skills add -g
+
+# Preview the generated skill without installing it
+agent-nook skills preview
+
+# Show what is installed where, and whether it is up to date
+agent-nook skills list
+
+# Re-sync managed installs after upgrading agent-nook
+agent-nook skills update        # project installs
+agent-nook skills update -g     # global installs
+
+# Remove managed installs
+agent-nook skills remove
+agent-nook skills remove -g
+```
+
+Installs follow the cross-agent convention used by the `hf` CLI: the central
+copy lives in `.agents/skills` (project) or `~/.agents/skills` (global), and a
+symlink is created in `.claude/skills` / `~/.claude/skills` so Claude Code finds
+it too (a copy is used on filesystems without symlink support). `--dest DIR`
+installs into a custom skills directory (skipping the Claude symlink);
+`--force` overwrites an existing install.
+
+Installs are marked as managed by agent-nook, so `update` and `remove` only
+touch directories agent-nook owns — user-placed skill dirs are never modified
+or deleted. After upgrading agent-nook, a one-line hint (at most once every
+24 h, on stderr) suggests `agent-nook skills update`; set
+`AGENT_NOOK_DISABLE_SKILL_HINT=1` to silence it.
+
 ### Optional mount flags
 
 Bind-family mounts (`bind`, `ro-bind`, `dev-bind`) support two optional flags
@@ -625,6 +669,39 @@ CLI equivalents:
 - `--unshare-cgroup`
 - `--unshare-user`
 - `--unshare-net` (also enables `--unshare-uts` and `--unshare-ipc`)
+
+### Capabilities: what the environment must provide
+
+agent-nook runs unprivileged and drops **all** capabilities by default, so the options you can use depend on the identity and capabilities the current environment gives you. Three cases matter:
+
+| Case | Identity | What the environment must provide |
+|---|---|---|
+| Host root, default (`uid`/`gid` unset) | the host user | **nothing** — bwrap forces a user namespace and maps `<uid> <uid> 1` |
+| Host root, `--uid 0 --gid 0` | root | `CAP_SETFCAP` to nest bwrap *with* a user namespace; `CAP_SYS_ADMIN` to nest it *without* one |
+| OCI image root | root `0:0` (an image with no `USER` runs as root) | `CAP_DAC_OVERRIDE` to write into read-only paths such as `/usr/bin` (`0555 dr-xr-xr-x`) |
+
+Notes:
+
+- **`CAP_SETFCAP` must be granted to the outer sandbox.** The kernel snapshots it from the parent namespace when the child user namespace is created, so granting it only inside is too late. `CAP_SETUID`/`CAP_SETGID` are not enough — the kernel rejects the uid-0 mapping before it checks them.
+- **`CAP_DAC_OVERRIDE` is what makes package installs work** inside an OCI root: without it `dnf install` cannot write into `/usr/bin` and fails with `Permission denied`. It is not needed for a host/bind root, where the sandbox runs as the host user.
+- **A capability outside the bounding set cannot be granted** — `--cap-add CAP_X` silently does nothing if `CAP_X` is absent from `CapBnd`.
+
+Check the environment before choosing options:
+
+```bash
+id -u; id -g
+grep ^Cap /proc/self/status
+capsh --decode=$(awk '/^CapEff/{print $2}' /proc/self/status)   # needs libcap
+unshare --user --map-root-user true && echo "userns OK"
+```
+
+| bwrap error | Missing capability |
+|---|---|
+| `setting up uid map: Operation not permitted` | `CAP_SETFCAP` on the outer sandbox |
+| `Creating new namespace failed: Operation not permitted` | `CAP_SYS_ADMIN` (privileged path), or user namespaces disabled on the host |
+| `Permission denied` writing inside an OCI root | `CAP_DAC_OVERRIDE` |
+
+Nesting a sandbox inside a sandbox is possible but not the default and rarely useful — an OCI-rooted sandbox is already a throwaway root where you are root. Like podman, it requires opting in by granting the capability above.
 
 ### Example: Running an agent with specific capabilities
 

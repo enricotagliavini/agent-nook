@@ -9,6 +9,7 @@ Usage:
     agent-nook run -- /usr/bin/python3 -c "print(42)"
     agent-nook status            # Shows status of running sandboxes
     agent-nook logs              # Shows recent log output
+    agent-nook skills add -g     # Installs the agent-nook skill for AI agents
 """
 
 from __future__ import annotations
@@ -308,6 +309,93 @@ def _build_parser() -> argparse.ArgumentParser:
     image_rm_parser = image_subparsers.add_parser("rm", help="Remove an image from the local cache")
     image_rm_parser.add_argument("image_name", metavar="IMAGE_NAME", help="Image name (folder) or reference to remove")
 
+    # skills command: manage the agent-nook skill for AI agents. The skill is
+    # generated from the installed CLI (see agent_nook.skills) and installed
+    # into the standard skills directories (.agents/skills, symlinked into
+    # .claude/skills for Claude Code), like the `hf skills` commands do.
+    skills_parser = subparsers.add_parser("skills", help="Manage AI agent skills (install/update/list/remove)")
+    skills_subparsers = skills_parser.add_subparsers(dest="skills_command", help="Skill subcommand")
+
+    # skills preview
+    skills_subparsers.add_parser("preview", help="Print the generated agent-nook SKILL.md")
+
+    # skills list
+    skills_subparsers.add_parser("list", help="List installed agent-nook skills")
+
+    # skills add
+    skills_add_parser = skills_subparsers.add_parser("add", help="Install the agent-nook skill for AI agents")
+    skills_add_parser.add_argument(
+        "name",
+        nargs="?",
+        default=None,
+        metavar="NAME",
+        help="Skill to install (default: agent-nook, the only skill agent-nook ships)",
+    )
+    skills_add_parser.add_argument(
+        "--global",
+        "-g",
+        dest="global_",
+        action="store_true",
+        help="Install globally (user-level ~/.agents/skills) instead of in the current project directory",
+    )
+    skills_add_parser.add_argument(
+        "--dest",
+        metavar="DIR",
+        default=None,
+        help="Install into a custom skills directory (path); skips the Claude Code symlink",
+    )
+    skills_add_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite an existing install in the destination",
+    )
+
+    # skills update
+    skills_update_parser = skills_subparsers.add_parser("update", help="Update installed agent-nook skills")
+    skills_update_parser.add_argument(
+        "name",
+        nargs="?",
+        default=None,
+        metavar="NAME",
+        help="Optional installed skill name to update (default: all managed skills)",
+    )
+    skills_update_parser.add_argument(
+        "--global",
+        "-g",
+        dest="global_",
+        action="store_true",
+        help="Use global skills directories instead of the current project",
+    )
+    skills_update_parser.add_argument(
+        "--dest",
+        metavar="DIR",
+        default=None,
+        help="Update skills in a custom skills directory",
+    )
+
+    # skills remove
+    skills_remove_parser = skills_subparsers.add_parser("remove", help="Remove installed agent-nook skills")
+    skills_remove_parser.add_argument(
+        "name",
+        nargs="?",
+        default=None,
+        metavar="NAME",
+        help="Skill to remove (default: agent-nook)",
+    )
+    skills_remove_parser.add_argument(
+        "--global",
+        "-g",
+        dest="global_",
+        action="store_true",
+        help="Remove from global skills directories instead of the current project",
+    )
+    skills_remove_parser.add_argument(
+        "--dest",
+        metavar="DIR",
+        default=None,
+        help="Remove skills from a custom skills directory",
+    )
+
     return parser
 
 
@@ -326,6 +414,14 @@ def main() -> int:
 
     # Auto-initialize configuration and directories
     _auto_init()
+
+    # Hint at installing/updating the agent-nook skill (throttled to once per
+    # 24 h, best-effort — never breaks the CLI). Skipped for the `skills`
+    # subcommand itself and when --quiet is set.
+    if args.subcommand != "skills" and not args.quiet:
+        from agent_nook.skills import check_skill_hint
+
+        check_skill_hint()
 
     try:
         return _dispatch_command(args)
@@ -352,6 +448,8 @@ def _dispatch_command(args: argparse.Namespace) -> int:
         return _cmd_list(args)
     elif subcommand == "image":
         return _cmd_image(args)
+    elif subcommand == "skills":
+        return _cmd_skills(args)
     else:
         print(f"Unknown command: {subcommand}", file=sys.stderr)
         return 1
@@ -586,6 +684,183 @@ def _cmd_image_rm(args, oci, logger) -> int:
         logger.error("No image named '%s' found.", args.image_name)
         return 1
     logger.info("Removed image: %s (%s)", args.image_name, removed)
+    return 0
+
+
+def _cmd_skills(args: argparse.Namespace) -> int:
+    """Handle the `skills` subcommand (preview / list / add / update / remove)."""
+    from agent_nook.skills import generator
+    from agent_nook.skills import manager
+
+    logger = logging.getLogger("agent_nook")
+    command = getattr(args, "skills_command", None)
+    if command == "preview":
+        print(generator.build_skill_md())
+        return 0
+    if command == "list":
+        return _cmd_skills_list(manager, logger)
+    if command == "add":
+        return _cmd_skills_add(args, generator, manager, logger)
+    if command == "update":
+        return _cmd_skills_update(args, generator, manager, logger)
+    if command == "remove":
+        return _cmd_skills_remove(args, manager, logger)
+    logger.error("No skills subcommand specified. Use 'preview', 'list', 'add', 'update', or 'remove'.")
+    logger.info("Run 'agent-nook skills --help' for usage.")
+    return 1
+
+
+def _cmd_skills_add(args, generator, manager, logger) -> int:
+    """`skills add`: install the agent-nook skill into a skills directory."""
+    name = (args.name or manager.SKILL_NAME).strip()
+    if name not in manager.KNOWN_SKILLS:
+        logger.error("Unknown skill '%s'. Available skills: %s", name, ", ".join(manager.KNOWN_SKILLS))
+        return 1
+
+    try:
+        roots = manager.resolve_roots(global_=args.global_, dest=Path(args.dest) if args.dest else None)
+    except ValueError as e:
+        logger.error("%s", e)
+        return 1
+
+    content = generator.build_skill_md()
+    try:
+        skill_dir = manager.install_skill(content, roots[0], force=args.force)
+    except FileExistsError as e:
+        logger.error("%s", e)
+        return 1
+    logger.info("Installed '%s' to %s", name, skill_dir)
+
+    # Claude Code only reads .claude/skills: expose the central install there
+    # too, unless a custom --dest was used (same behavior as the hf CLI).
+    if args.dest is None:
+        claude_dir = manager.claude_root(global_=args.global_)
+        if claude_dir.expanduser().resolve() == roots[0].expanduser().resolve():
+            logger.info("%s already points to %s, skipping symlink.", claude_dir.expanduser(), roots[0])
+        else:
+            try:
+                link_path = manager.create_claude_symlink(claude_dir, skill_dir, force=args.force)
+            except FileExistsError as e:
+                logger.error("%s", e)
+                return 1
+            if link_path.is_symlink():
+                logger.info("Created symlink: %s", link_path)
+            else:
+                logger.info("Copied '%s' to %s", name, link_path)
+
+    if not args.global_ and args.dest is None:
+        logger.info("Hint: run `agent-nook skills add %s --global` to install the skill globally instead.", name)
+    return 0
+
+
+def _cmd_skills_update(args, generator, manager, logger) -> int:
+    """`skills update`: re-sync managed skill installs with the current CLI version."""
+    try:
+        roots = manager.resolve_update_roots(global_=args.global_, dest=Path(args.dest) if args.dest else None)
+    except ValueError as e:
+        logger.error("%s", e)
+        return 1
+
+    content = generator.build_skill_md()
+    try:
+        results = manager.update_skills(roots, content, selector=args.name)
+    except ValueError as e:
+        logger.error("%s", e)
+        return 1
+
+    if not results:
+        logger.info("No installed skills found.")
+        return 0
+    for result in results:
+        detail = f" ({result.detail})" if result.detail else ""
+        logger.info("%s: %s%s", result.name, result.status, detail)
+    if not args.global_ and args.dest is None:
+        command = f"agent-nook skills update {args.name} --global" if args.name else "agent-nook skills update --global"
+        logger.info("Hint: run `%s` to update globally installed skills instead.", command)
+    return 0
+
+
+def _cmd_skills_remove(args, manager, logger) -> int:
+    """`skills remove`: remove managed skill installs (and their Claude symlinks)."""
+    name = (args.name or manager.SKILL_NAME).strip()
+    if name not in manager.KNOWN_SKILLS:
+        logger.error("Unknown skill '%s'. Available skills: %s", name, ", ".join(manager.KNOWN_SKILLS))
+        return 1
+
+    try:
+        roots = manager.resolve_update_roots(global_=args.global_, dest=Path(args.dest) if args.dest else None)
+    except ValueError as e:
+        logger.error("%s", e)
+        return 1
+
+    removed: list[Path] = []
+    unmanaged: list[Path] = []
+    for root in roots:
+        result = manager.remove_skills_in_root(root, name)
+        removed.extend(result.removed)
+        unmanaged.extend(result.unmanaged)
+
+    if not removed and not unmanaged:
+        logger.error("No skill named '%s' installed in the searched directories.", name)
+        return 1
+    for path in removed:
+        logger.info("Removed: %s", path)
+    for path in unmanaged:
+        logger.warning("Skipped (not managed by agent-nook, remove it manually): %s", path)
+    return 0
+
+
+def _cmd_skills_list(manager, logger) -> int:
+    """`skills list`: show installed skills, where they are exposed, and whether they are current."""
+    from agent_nook import __version__
+
+    # One row per discovered skill directory; the LOCATIONS column lists every
+    # root that exposes it (a central install shows up under both its own root
+    # and the Claude symlink root).
+    locations = [
+        ("project", manager.agents_skills_local()),
+        ("project (claude)", manager.claude_skills_local()),
+        ("global", manager.agents_skills_global()),
+        ("global (claude)", manager.claude_skills_global()),
+    ]
+    found: dict[Path, set[str]] = {}
+    for label, root in locations:
+        for skill_dir in manager.iter_skill_dirs([root]):
+            found.setdefault(skill_dir, set()).add(label)
+
+    if not found:
+        logger.info("No agent-nook skills installed.")
+        logger.info("Install one with `agent-nook skills add` (project) or `agent-nook skills add -g` (global).")
+        return 0
+
+    logger.info("Installed agent-nook skills:")
+    headers = ("NAME", "LOCATIONS", "STATUS")
+    rows = []
+    for skill_dir in sorted(found, key=lambda d: d.name):
+        labels = ", ".join(sorted(found[skill_dir]))
+        if not manager.is_managed(skill_dir):
+            status = "unmanaged"
+        else:
+            installed = manager.installed_version(skill_dir)
+            if installed is None:
+                status = "unmanaged"
+            elif installed == __version__:
+                status = f"up-to-date (v{installed})"
+            else:
+                status = f"stale (generated with v{installed})"
+        rows.append((skill_dir.name, labels, status))
+
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(cell))
+
+    def format_row(cells) -> str:
+        return "  ".join(cell.ljust(widths[i]) for i, cell in enumerate(cells)).rstrip()
+
+    logger.info(format_row(headers))
+    for row in rows:
+        logger.info(format_row(row))
     return 0
 
 
